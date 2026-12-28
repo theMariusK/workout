@@ -779,6 +779,24 @@ class AppState extends ChangeNotifier {
         picked = null;
       });
 
+  List<Session> sessionsOn(DateTime day) => [
+        for (final s in sessions)
+          if (daysBetween(s.date, day) == 0) s,
+      ];
+
+  /// Puts what was really done in place of one exercise of one finished
+  /// workout. The workout's plan and every other day stay as they were.
+  void replaceLogged(DateTime date, String workout, String old,
+          LoggedExercise logged) =>
+      change(() {
+        for (final s in sessions) {
+          if (s.date != date || s.workoutName != workout) continue;
+          final i = s.exercises.indexWhere((e) => e.exercise.name == old);
+          if (i >= 0) s.exercises[i] = logged;
+          return;
+        }
+      });
+
   /// Keeps the list in date order when an earlier day is logged.
   void _insert(Session session) {
     final i = sessions.indexWhere((s) => s.date.isAfter(session.date));
@@ -2422,6 +2440,11 @@ const _lt = <String, String>{
   'Finish': 'Baigti',
   'Finish workout': 'Baigti treniruotę',
   'Add set': 'Pridėti seriją',
+  'Swap': 'Keisti',
+  'Set {0}': 'Serija {0}',
+  'Instead of {0}': 'Vietoj: {0}',
+  'Tap an exercise to fix its sets, or swap it for what you did instead. Only this day changes.':
+      'Paspausk pratimą, kad pataisytum serijas, arba pakeisk jį tuo, ką darei vietoj jo. Keičiasi tik ši diena.',
   'Remove set {0}': 'Pašalinti seriją {0}',
   'Log set {0}': 'Įrašyti seriją {0}',
   'Go to set {0}': 'Eiti į seriją {0}',
@@ -3857,6 +3880,7 @@ class _WeekStripState extends State<_WeekStrip> {
             Expanded(
               child: _WeekDay(
                 day: DateTime(monday.year, monday.month, monday.day + i),
+                editable: back == 0,
               ),
             ),
         ]),
@@ -3866,18 +3890,26 @@ class _WeekStripState extends State<_WeekStrip> {
 }
 
 class _WeekDay extends StatelessWidget {
-  const _WeekDay({required this.day});
+  const _WeekDay({required this.day, required this.editable});
   final DateTime day;
+  final bool editable;
 
   @override
   Widget build(BuildContext context) {
     final trained =
         watch(context).sessions.any((s) => daysBetween(s.date, day) == 0);
     final today = daysBetween(day, DateTime.now()) == 0;
+    final open =
+        editable && trained ? () => push(context, DayScreen(day)) : null;
     return Semantics(
       label: t(trained ? '{0}, trained' : '{0}, no workout', [longDate(day)]),
+      button: open != null,
+      onTap: open,
       excludeSemantics: true,
-      child: Column(children: [
+      child: InkWell(
+        onTap: open,
+        borderRadius: BorderRadius.circular(12),
+        child: Column(children: [
         Container(
           width: 38,
           height: 38,
@@ -3902,8 +3934,197 @@ class _WeekDay extends StatelessWidget {
         Tr(shortWeekday(day),
             style: today ? _bodyBold.copyWith(fontSize: 14) : _small),
       ]),
+      ),
     );
   }
+}
+
+/// What was done on a day of this week, open to corrections: an exercise
+/// swapped for another on the spot, or a weight noted down wrong.
+class DayScreen extends StatelessWidget {
+  const DayScreen(this.day, {super.key});
+  final DateTime day;
+
+  static void _edit(BuildContext context, Session session,
+          LoggedExercise old, Exercise exercise) =>
+      showSheet(context, LoggedSheet(session, old, exercise));
+
+  static Future<void> _swap(
+      BuildContext context, Session session, LoggedExercise old) async {
+    final picked = await showModalBottomSheet<Exercise>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => ExercisePicker(
+          exclude: {for (final e in session.exercises) e.exercise.name}),
+    );
+    if (picked == null || !context.mounted) return;
+    _edit(context, session, old, picked);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = watch(context);
+    return Scaffold(
+      appBar: AppBar(title: Tr(capital(longDate(day)))),
+      body: ListView(children: [
+        for (final session in app.sessionsOn(day)) ...[
+          SectionTitle(session.workoutName),
+          for (final e in session.exercises)
+            LineRow(
+              title: e.exercise.name,
+              subtitle: e.sets
+                  .map((s) => setText(s, e.exercise.gear))
+                  .join(', '),
+              trailing: TextButton.icon(
+                onPressed: () => _swap(context, session, e),
+                icon: const Icon(Icons.swap_horiz, size: 20),
+                label: const Tr('Swap'),
+              ),
+              onTap: () => _edit(context, session, e, e.exercise),
+            ),
+        ],
+        Padding(
+          padding: const EdgeInsets.all(20),
+          child: Tr(
+              'Tap an exercise to fix its sets, or swap it for what you did instead. Only this day changes.',
+              style: _body.copyWith(color: C.muted)),
+        ),
+      ]),
+    );
+  }
+}
+
+/// The sets of one finished exercise. Nothing changes until it is saved.
+class LoggedSheet extends StatefulWidget {
+  const LoggedSheet(this.session, this.old, this.exercise, {super.key});
+  final Session session;
+  final LoggedExercise old;
+
+  /// The same as [old]'s, unless it is being swapped.
+  final Exercise exercise;
+
+  @override
+  State<LoggedSheet> createState() => _LoggedSheetState();
+}
+
+class _LoggedSheetState extends State<LoggedSheet> {
+  final form = GlobalKey<FormState>();
+  late final List<(TextEditingController, TextEditingController)> sets = _start();
+
+  bool get swapping => widget.exercise.name != widget.old.exercise.name;
+
+  static (TextEditingController, TextEditingController) _fields(
+          double weight, int reps) =>
+      (
+        TextEditingController(text: fmt(weight)),
+        TextEditingController(text: '$reps'),
+      );
+
+  /// A swapped-in exercise starts from the weights last lifted with it.
+  List<(TextEditingController, TextEditingController)> _start() {
+    final last = swapping
+        ? app.lastLog(widget.exercise.name, before: widget.session.date)?.sets
+        : null;
+    final blank = widget.exercise.gear == Gear.barbell ? _barWeight : 0.0;
+    return [
+      for (final (i, s) in widget.old.sets.indexed)
+        _fields(
+            !swapping
+                ? s.weight
+                : last == null
+                    ? blank
+                    : last[math.min(i, last.length - 1)].weight,
+            s.reps),
+    ];
+  }
+
+  @override
+  void dispose() {
+    for (final (weight, reps) in sets) {
+      weight.dispose();
+      reps.dispose();
+    }
+    super.dispose();
+  }
+
+  void save() {
+    if (!form.currentState!.validate()) return;
+    app.replaceLogged(
+      widget.session.date,
+      widget.session.workoutName,
+      widget.old.exercise.name,
+      LoggedExercise(widget.exercise, [
+        for (final (weight, reps) in sets)
+          SetEntry(parseNumber(weight.text)!, parseNumber(reps.text)!.round(),
+              done: true),
+      ]),
+    );
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+        child: Form(
+          key: form,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Tr(widget.exercise.name, style: display(28)),
+              if (swapping)
+                Tr(t('Instead of {0}', [widget.old.exercise.name]),
+                    style: _body.copyWith(color: C.muted)),
+              for (final (i, (weight, reps)) in sets.indexed) ...[
+                const SizedBox(height: 14),
+                Tr(t('Set {0}', [i + 1]), style: _bodyBold),
+                const SizedBox(height: 6),
+                Row(
+                    key: ObjectKey(weight),
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: NumberField(
+                            label: widget.exercise.gear == Gear.bodyweight
+                                ? 'Added weight'
+                                : 'Weight',
+                            unit: 'kg',
+                            controller: weight,
+                            min: 0,
+                            max: 400),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: NumberField(
+                            label: 'Reps',
+                            unit: 'reps',
+                            controller: reps,
+                            min: 1,
+                            max: 100),
+                      ),
+                    ]),
+              ],
+              Row(children: [
+                TextButton(
+                  onPressed: () => setState(() => sets.add((
+                        TextEditingController(text: sets.last.$1.text),
+                        TextEditingController(text: sets.last.$2.text),
+                      ))),
+                  child: const Tr('Add set'),
+                ),
+                const Spacer(),
+                if (sets.length > 1)
+                  TextButton(
+                    onPressed: () => setState(sets.removeLast),
+                    style: TextButton.styleFrom(foregroundColor: C.muted),
+                    child: Tr(t('Remove set {0}', [sets.length])),
+                  ),
+              ]),
+              const SizedBox(height: 8),
+              FilledButton(onPressed: save, child: const Tr('Save')),
+            ],
+          ),
+        ),
+      );
 }
 
 class _CheckInStatus extends StatelessWidget {
