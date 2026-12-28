@@ -1,30 +1,31 @@
 // Workout tracker.
-// Single file on purpose, so it can be pasted into https://dartpad.dev.
+// The app is in this file; sharing with a partner talks to Firebase from
+// sync.dart.
 // Everything is saved on the phone after each change; see "Saving" below.
 //
-// DartPad doesn't start plugins, so saving there needs two more lines. Don't
-// keep them here: they stop the iPhone app from building.
-//   with the imports:
-//     import 'package:shared_preferences_web/shared_preferences_web.dart';
-//   in main(), before loadApp():
-//     SharedPreferencesPlugin.registerWith(null);
+// DartPad doesn't start plugins, so saving and linking there need each plugin
+// registered in main(). Don't keep those lines here: they break phone builds.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/cupertino.dart'
     show CupertinoLocalizations, DefaultCupertinoLocalizations;
-import 'package:flutter/foundation.dart' show SynchronousFuture;
+import 'package:flutter/foundation.dart' show SynchronousFuture, kIsWeb, mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'sync.dart';
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await loadApp();
   runApp(AppScope(child: const WorkoutApp()));
+  unawaited(link.start());
 }
 
 // ---------------------------------------------------------------------------
@@ -325,14 +326,49 @@ class Part {
 }
 
 class FoodEntry {
-  FoodEntry(this.day, this.meal, this.food, this.grams);
+  FoodEntry(this.day, this.meal, this.food, this.grams,
+      {String? id,
+      this.partnerGrams = 0,
+      this.by,
+      Set<String>? bought,
+      this.used = false,
+      this.sample = false})
+      : id = id ?? newId(),
+        bought = bought ?? {};
+
+  final String id;
   final DateTime day;
   final Meal meal;
   Food food;
-  double grams;
+  double grams; // yours
+
+  // The rest matters for the plan only.
+  double partnerGrams;
+  String? by; // who added it; null means you, before linking
+  Set<String> bought; // ingredients ticked off the shopping list
+  bool used; // logged as eaten
+  final bool sample;
 
   double get kcal => food.kcal * grams / 100;
   double get protein => food.protein * grams / 100;
+}
+
+/// Sorts in the order things were added, and two phones won't make the same one.
+String newId() =>
+    '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-'
+    '${math.Random().nextInt(1 << 30).toRadixString(36)}';
+
+/// One line of the shopping list.
+class ShoppingItem {
+  ShoppingItem(this.food);
+  final Food food;
+  double open = 0; // grams still to buy
+  double bought = 0;
+  final Set<String?> by = {}; // who planned what needs it
+  final List<FoodEntry> entries = [];
+
+  bool get ticked => open <= 0;
+  double get shown => ticked ? bought : open;
 }
 
 double sumKcal(Iterable<FoodEntry> e) => e.fold(0, (n, x) => n + x.kcal);
@@ -396,6 +432,21 @@ const _sampleDays = <Map<Meal, Map<Food, double>>>[
 
 class AppState extends ChangeNotifier {
   bool ready = false;
+  String name = '';
+
+  // Linking with a partner. All empty until you link.
+  String? uid; // your account
+  String? household; // what the two of you share
+  String? partnerId;
+  Map<String, String> names = {};
+
+  /// The shared plan as the database has it, so only changes are sent.
+  Map<String, dynamic> synced = {};
+
+  bool get hasPartner => household != null && partnerId != null;
+  String get partnerName => names[partnerId] ?? 'Partner';
+  String nameOf(String? id) =>
+      id == null || id == uid ? name : names[id] ?? 'Partner';
   Goal goal = Goal.gainMuscle;
   double height = 0;
   Sex sex = Sex.male;
@@ -449,6 +500,7 @@ class AppState extends ChangeNotifier {
         for (final e in plan) {
           if (e.food != old) continue;
           e.grams = e.grams / old.portion * meal.portion;
+          e.partnerGrams = e.partnerGrams / old.portion * meal.portion;
           e.food = meal;
         }
       });
@@ -497,33 +549,47 @@ class AppState extends ChangeNotifier {
     return food.portion;
   }
 
-  /// Everything planned from today on, minus meals already logged.
+  /// Everything planned from today on that hasn't been eaten. Alone, logging
+  /// that meal counts too; with a partner, only "Log as eaten" does, so both
+  /// phones show the same list.
   List<FoodEntry> get toBuy => [
         for (final e in plan)
           if (daysBetween(DateTime.now(), e.day) >= 0 &&
-              !foodOn(eaten, e.day).any((x) => x.meal == e.meal))
+              !e.used &&
+              (household != null ||
+                  !foodOn(eaten, e.day).any((x) => x.meal == e.meal)))
             e,
       ];
 
   /// The ingredients for [toBuy], added up.
-  Map<Food, double> shoppingList() {
-    final need = <Food, double>{};
+  List<ShoppingItem> shoppingList() {
+    final items = <String, ShoppingItem>{};
     for (final e in toBuy) {
+      final total = e.grams + e.partnerGrams;
       final parts = e.food.isMeal
           ? [
               for (final p in e.food.parts)
-                Part(p.food, p.grams * e.grams / e.food.portion),
+                Part(p.food, p.grams * total / e.food.portion),
             ]
-          : [Part(e.food, e.grams)];
+          : [Part(e.food, total)];
       for (final p in parts) {
-        need[p.food] = (need[p.food] ?? 0) + p.grams;
+        final item =
+            items.putIfAbsent(p.food.name, () => ShoppingItem(p.food));
+        if (e.bought.contains(p.food.name)) {
+          item.bought += p.grams;
+        } else {
+          item.open += p.grams;
+        }
+        item.by.add(e.by);
+        item.entries.add(e);
       }
     }
-    final names = need.keys.toList()..sort((a, b) => byName(a.name, b.name));
-    return {for (final f in names) f: need[f]!};
+    return items.values.toList()
+      ..sort((a, b) => byName(a.food.name, b.food.name));
   }
 
   void setUp({
+    required String name,
     required Goal goal,
     required Sex sex,
     required int age,
@@ -532,6 +598,7 @@ class AppState extends ChangeNotifier {
     required double weight,
     double? waist,
   }) {
+    this.name = name;
     this.goal = goal;
     this.sex = sex;
     this.age = age;
@@ -559,7 +626,8 @@ class AppState extends ChangeNotifier {
         workouts.clear();
         sessions.clear();
         eaten.clear();
-        plan.clear();
+        // A shared plan stays: it isn't only yours.
+        plan.removeWhere((e) => household == null || e.sample);
         meals.clear();
         body
           ..clear()
@@ -670,6 +738,7 @@ class AppState extends ChangeNotifier {
   }
 
   String exportJson() => const JsonEncoder.withIndent('  ').convert({
+        'name': name,
         'goal': goal.label,
         'sex': sex.label,
         'age': age,
@@ -779,7 +848,18 @@ class AppState extends ChangeNotifier {
 
     List<Object> entries(List<FoodEntry> list) => [
           for (final e in list)
-            [e.day.toIso8601String(), e.meal.name, id(e.food), e.grams],
+            [
+              e.day.toIso8601String(),
+              e.meal.name,
+              id(e.food),
+              e.grams,
+              e.id,
+              e.by,
+              e.partnerGrams,
+              e.bought.toList(),
+              e.used,
+              e.sample,
+            ],
         ];
     Object session(Session s) => {
           'date': s.date.toIso8601String(),
@@ -798,6 +878,12 @@ class AppState extends ChangeNotifier {
     return {
       'version': _saveVersion,
       'lang': lang.name,
+      'name': name,
+      'uid': uid,
+      'household': household,
+      'partnerId': partnerId,
+      'names': names,
+      'synced': synced,
       'goal': goal.name,
       'sex': sex.name,
       'activity': activity.name,
@@ -869,11 +955,20 @@ class AppState extends ChangeNotifier {
     }
     List<Food> foodList(Object? ids) =>
         [for (final i in ids as List) table[i as int]];
-    List<FoodEntry> entries(Object? list) => [
-          for (final e in list as List)
-            FoodEntry(date(e[0]), Meal.values.byName(e[1] as String),
-                table[e[2] as int], number(e[3])),
-        ];
+    FoodEntry entry(List<dynamic> e) {
+      final extra = e.length > 4; // saved before linking was added if not
+      return FoodEntry(date(e[0]), Meal.values.byName(e[1] as String),
+          table[e[2] as int], number(e[3]),
+          id: extra ? e[4] as String : null,
+          by: extra ? e[5] as String? : null,
+          partnerGrams: extra ? number(e[6]) : 0,
+          bought: extra ? Set<String>.from(e[7] as List) : null,
+          used: extra && e[8] as bool,
+          sample: extra && e[9] as bool);
+    }
+
+    List<FoodEntry> entries(Object? list) =>
+        [for (final e in list as List) entry(e as List)];
 
     final newLang = Lang.values.byName(m['lang'] as String);
     final newGoal = Goal.values.byName(m['goal'] as String);
@@ -918,6 +1013,12 @@ class AppState extends ChangeNotifier {
       ..clear()
       ..addAll(items);
     lang = newLang;
+    name = m['name'] as String? ?? '';
+    uid = m['uid'] as String?;
+    household = m['household'] as String?;
+    partnerId = m['partnerId'] as String?;
+    names = Map<String, String>.from(m['names'] as Map? ?? const {});
+    synced = Map<String, dynamic>.from(m['synced'] as Map? ?? const {});
     goal = newGoal;
     sex = newSex;
     activity = newActivity;
@@ -1022,7 +1123,9 @@ class AppState extends ChangeNotifier {
           if (d < 0 || (d == 0 && meal == Meal.breakfast)) {
             eaten.add(FoodEntry(day, meal, food, grams));
           }
-          if (d >= 0) plan.add(FoodEntry(day, meal, food, grams));
+          if (d >= 0) {
+            plan.add(FoodEntry(day, meal, food, grams, sample: true));
+          }
         });
       });
     }
@@ -1039,6 +1142,290 @@ class AppScope extends InheritedNotifier<AppState> {
 
 AppState watch(BuildContext context) =>
     context.dependOnInheritedWidgetOfExactType<AppScope>()!.notifier!;
+
+// ---------------------------------------------------------------------------
+// Sharing with a partner
+// ---------------------------------------------------------------------------
+
+final cloud = Cloud();
+final link = PartnerLink();
+
+Map<String, Object?> foodDoc(Food f) => {
+      'name': f.name,
+      'kcal': f.kcal,
+      'protein': f.protein,
+      'portion': f.portion,
+      'servings': f.servings,
+      'parts': [
+        for (final p in f.parts) {...foodDoc(p.food), 'grams': p.grams},
+      ],
+    };
+
+final _received = <String, Food>{};
+
+/// The food you already have that is just like this one, or else a new one.
+Food foodFromDoc(Map<dynamic, dynamic> d) {
+  double number(Object? v) => (v as num).toDouble();
+  final food = Food(
+    d['name'] as String,
+    number(d['kcal']),
+    number(d['protein']),
+    number(d['portion']),
+    servings: (d['servings'] as num).toInt(),
+    parts: [
+      for (final p in d['parts'] as List)
+        Part(foodFromDoc(p as Map), number(p['grams'])),
+    ],
+  );
+  final key = jsonEncode(foodDoc(food));
+  for (final f in [...app.meals, ...app.foods]) {
+    if (jsonEncode(foodDoc(f)) == key) return f;
+  }
+  return _received[key] ??= food;
+}
+
+/// Adds a partner's meal or food to yours, so you can use it again.
+void _keep(Food food) {
+  for (final p in food.parts) {
+    _keep(p.food);
+  }
+  final list = food.isMeal ? app.meals : app.foods;
+  final known = [...app.meals, ...app.foods]
+      .any((f) => f.name.toLowerCase() == food.name.toLowerCase());
+  if (!known) list.add(food);
+}
+
+/// A planned entry as the database holds it, with amounts kept per person.
+Map<String, Object?> planDoc(FoodEntry e) => {
+      'day': isoDate(e.day),
+      'meal': e.meal.name,
+      'food': foodDoc(e.food),
+      'portions': {
+        if (e.grams > 0) app.uid!: e.grams,
+        if (e.partnerGrams > 0 && app.partnerId != null)
+          app.partnerId!: e.partnerGrams,
+      },
+      'by': e.by ?? app.uid,
+      'bought': e.bought.toList()..sort(),
+      'used': e.used,
+    };
+
+/// Keeps the meal plan the same as the shared one.
+class PartnerLink {
+  StreamSubscription<Household>? _household;
+  StreamSubscription<Map<String, Map<String, dynamic>>>? _plan;
+  Map<String, Map<String, dynamic>>? _remote;
+  bool _starting = false;
+
+  /// What went wrong, if anything, to show on the partner screen.
+  final problem = ValueNotifier<String?>(null);
+
+  bool get live => _household != null;
+
+  void _failed(Object e) {
+    debugPrint('Sharing: $e');
+    problem.value = problemText(e);
+  }
+
+  Future<void> start() async {
+    if (app.household == null || _starting || live || !kIsWeb) return;
+    _starting = true;
+    try {
+      await cloud.ready();
+      if (app.household == null) return;
+      if (cloud.uid != app.uid) {
+        // Signed out, for example because browser data was cleared.
+        app.change(_forget);
+        problem.value = 'You were signed out, so link again.';
+        return;
+      }
+      _listen(app.household!);
+      _push();
+    } catch (e) {
+      _failed(e);
+    } finally {
+      _starting = false;
+    }
+  }
+
+  void stop() {
+    _household?.cancel();
+    _plan?.cancel();
+    _household = null;
+    _plan = null;
+    _remote = null;
+  }
+
+  void _listen(String id) {
+    _household = cloud.household(id).listen((h) {
+      problem.value = null;
+      if (!h.members.contains(app.uid)) {
+        stop();
+        app.change(_forget);
+        return;
+      }
+      final partner = h.members.where((m) => m != app.uid).firstOrNull;
+      final names = {...app.names, ...h.names};
+      if (partner != app.partnerId || !mapEquals(names, app.names)) {
+        app.change(() {
+          final moved = partner != app.partnerId;
+          app.partnerId = partner;
+          app.names = names;
+          if (moved) _apply();
+        });
+      }
+      // Only now is it known who the partner is, which reading the plan needs.
+      _plan ??= cloud.plan(id).listen((docs) {
+        _remote = docs;
+        app.change(_apply);
+      }, onError: _failed);
+    }, onError: _failed);
+  }
+
+  /// Makes the plan on this phone match the shared one. Entries are updated in
+  /// place, so a sheet that has one open still changes the right thing.
+  void _apply() {
+    final docs = _remote;
+    if (docs == null) return;
+    final current = {for (final e in app.plan) e.id: e};
+    final plan = <FoodEntry>[];
+    final synced = <String, dynamic>{};
+    for (final id in docs.keys.toList()..sort()) {
+      try {
+        final d = docs[id]!;
+        final portions = d['portions'] as Map;
+        double amountOf(String? who) =>
+            (portions[who] as num?)?.toDouble() ?? 0;
+        final mine = amountOf(app.uid);
+        final theirs = app.partnerId == null ? 0.0 : amountOf(app.partnerId);
+        if (mine <= 0 && theirs <= 0) continue;
+        final food = foodFromDoc(d['food'] as Map);
+        final entry = current[id] ??
+            FoodEntry(DateTime.parse(d['day'] as String),
+                Meal.values.byName(d['meal'] as String), food, mine,
+                id: id);
+        entry
+          ..food = food
+          ..grams = mine
+          ..partnerGrams = theirs
+          ..by = d['by'] as String?
+          ..used = d['used'] == true
+          ..bought = Set<String>.from(d['bought'] as List? ?? const []);
+        plan.add(entry);
+        synced[id] = planDoc(entry);
+        if (!app.synced.containsKey(id)) _keep(food);
+      } catch (e) {
+        debugPrint('Skipped a shared entry: $e');
+      }
+    }
+    app.plan
+      ..clear()
+      ..addAll(plan);
+    app.synced = synced;
+  }
+
+  /// Sends what changed on this phone.
+  void _push() {
+    final id = app.household;
+    if (id == null || app.uid == null) return;
+    void send(Future<void> write) => unawaited(write.catchError(_failed));
+    // Old plans aren't worth sharing, or loading every time.
+    app.plan.removeWhere((e) => daysBetween(e.day, DateTime.now()) > 14);
+    final now = {for (final e in app.plan) e.id: planDoc(e)};
+    now.forEach((key, doc) {
+      final old = app.synced[key] as Map?;
+      if (old == null) {
+        send(cloud.addEntry(id, key, doc));
+        return;
+      }
+      final changes = {
+        for (final field in doc.keys)
+          if (jsonEncode(doc[field]) != jsonEncode(old[field]))
+            field: doc[field],
+      };
+      if (changes.isNotEmpty) send(cloud.changeEntry(id, key, changes));
+    });
+    for (final key in app.synced.keys) {
+      if (!now.containsKey(key)) send(cloud.removeEntry(id, key));
+    }
+    app.synced = now;
+  }
+
+  void onChange() {
+    if (app.household == null) return;
+    if (!live) {
+      unawaited(start());
+      return;
+    }
+    _push();
+    if (app.name.isNotEmpty && app.names[app.uid] != app.name) {
+      app.names = {...app.names, app.uid!: app.name};
+      unawaited(cloud.setName(app.household!, app.name).catchError(_failed));
+    }
+  }
+
+  void _attach(String uid, String household) {
+    stop();
+    app.change(() {
+      // Made-up sample meals would only get in your partner's way.
+      app.plan.removeWhere((e) => e.sample);
+      app.uid = uid;
+      app.household = household;
+      app.partnerId = null;
+      app.names = {uid: app.name};
+      app.synced = {};
+    });
+    unawaited(start());
+  }
+
+  /// Back to planning alone, keeping your own amounts.
+  void _forget() {
+    stop();
+    app.household = null;
+    app.partnerId = null;
+    app.synced = {};
+    app.plan.removeWhere((e) => e.grams <= 0);
+    for (final e in app.plan) {
+      e.partnerGrams = 0;
+    }
+  }
+
+  /// Makes a code for your partner, setting up the shared plan first if needed.
+  Future<String> invite() async {
+    final uid = await cloud.signIn();
+    if (app.household == null) _attach(uid, await cloud.create(app.name));
+    return cloud.invite(app.household!);
+  }
+
+  Future<void> join(String code) async {
+    final uid = await cloud.signIn();
+    _attach(uid, await cloud.join(code, app.name));
+  }
+
+  /// Signs in to a saved account and picks up what it shares. False when that
+  /// account isn't linked to anyone.
+  Future<bool> signInToAccount(String email, String password) async {
+    final uid = await cloud.signInWithEmail(email, password);
+    final household = await cloud.findHousehold();
+    app.change(() => app.uid = uid);
+    if (household == null) return false;
+    _attach(uid, household);
+    return true;
+  }
+
+  Future<void> unlink() async {
+    final id = app.household!;
+    await cloud.ready();
+    stop(); // so your own leaving isn't read back as a change
+    try {
+      await cloud.leave(id);
+    } catch (e) {
+      unawaited(start());
+      rethrow;
+    }
+    app.change(_forget);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Saving
@@ -1079,6 +1466,7 @@ Future<void> loadApp() async {
     debugPrint('Storage is not available: $e');
     _diskWorks = false;
   }
+  app.addListener(link.onChange); // first, so what it notes is saved too
   app.addListener(saveApp);
 }
 
@@ -1350,6 +1738,77 @@ const _lt = <String, String>{
   'Your saved data couldn’t be opened, so you’re starting fresh. A copy of it is kept on this phone.':
       'Išsaugotų duomenų atidaryti nepavyko, todėl pradedi iš naujo. Jų kopija '
           'liko šiame telefone.',
+
+  // Partner
+  'Your name': 'Tavo vardas',
+  'Enter your name': 'Įvesk savo vardą',
+  'Save name': 'Išsaugoti vardą',
+  'Partner': 'Partneris',
+  'Link partner': 'Susieti partnerį',
+  'Not linked': 'Nesusieta',
+  'Linked with {0}': 'Susieta: {0}',
+  'Waiting for your partner to join': 'Laukiama, kol prisijungs partneris',
+  'Plan meals and shop together. You share the meal plan and shopping list. Workouts, weight and what you eat stay on this phone.':
+      'Planuokite valgius ir apsipirkite kartu. Bendri bus tik valgiaraštis ir '
+          'pirkinių sąrašas. Treniruotės, svoris ir tai, ką valgai, lieka '
+          'šiame telefone.',
+  'Create invite code': 'Sukurti pakvietimo kodą',
+  'New invite code': 'Naujas pakvietimo kodas',
+  'Send this code to your partner. It works once, for 24 hours.':
+      'Nusiųsk šį kodą partneriui. Jis galioja vieną kartą, 24 valandas.',
+  'Copy code': 'Kopijuoti kodą',
+  'Code copied': 'Kodas nukopijuotas',
+  'Got a code from your partner?': 'Gavai kodą iš partnerio?',
+  'Invite code': 'Pakvietimo kodas',
+  'Join': 'Prisijungti',
+  'Unlink': 'Atsieti',
+  'Unlink from your partner?': 'Atsieti nuo partnerio?',
+  'You keep your own planned meals. The shared plan stops updating.':
+      'Tavo suplanuoti valgiai liks. Bendras planas nebebus atnaujinamas.',
+  'Linking works in the web version for now.':
+      'Kol kas susieti galima tik internetinėje versijoje.',
+  'Account': 'Paskyra',
+  'Save your account': 'Išsaugoti paskyrą',
+  'So you can get the shared plan back on a new phone':
+      'Kad naujame telefone atgautum bendrą planą',
+  'Sign in': 'Prisijungti prie paskyros',
+  'If you saved an account before': 'Jei jau išsaugojai paskyrą anksčiau',
+  'Signed in as {0}': 'Prisijungta: {0}',
+  'Email': 'El. paštas',
+  'Password': 'Slaptažodis',
+  'Forgot password?': 'Pamiršai slaptažodį?',
+  'Check your email for a link to set a new password.':
+      'Paštu gausi nuorodą naujam slaptažodžiui nustatyti.',
+  'Account saved': 'Paskyra išsaugota',
+  'Signed in. This account isn’t linked to anyone yet.':
+      'Prisijungta. Ši paskyra dar su niekuo nesusieta.',
+  'The shared meal plan stays.': 'Bendras valgiaraštis liks.',
+  'You were signed out, so link again.':
+      'Buvai atjungtas, todėl susiek iš naujo.',
+  'That code doesn’t work. It may be mistyped, used or expired.':
+      'Šis kodas netinka. Gal įvestas su klaida, panaudotas ar nebegalioja.',
+  'The database refused this. Check that its rules are published.':
+      'Duomenų bazė atmetė užklausą. Patikrink, ar paskelbtos jos taisyklės.',
+  'This way of signing in isn’t turned on in Firebase.':
+      'Toks prisijungimo būdas neįjungtas „Firebase“.',
+  'That email already has an account. Sign in.':
+      'Šis el. paštas jau turi paskyrą. Prisijunk.',
+  'That doesn’t look like an email address.': 'Tai nepanašu į el. paštą.',
+  'Use a password of at least 6 characters.':
+      'Slaptažodį turi sudaryti bent 6 ženklai.',
+  'The email or password is wrong.': 'Neteisingas el. paštas arba slaptažodis.',
+  'Too many tries. Wait a while and try again.':
+      'Per daug bandymų. Palauk ir bandyk dar kartą.',
+  'Couldn’t connect. Check your internet and try again.':
+      'Prisijungti nepavyko. Patikrink internetą ir bandyk dar kartą.',
+  'Who is it for?': 'Kam?',
+  'Me': 'Man',
+  'Both': 'Abiem',
+  'You': 'Tu',
+  'Only you': 'Tik tau',
+  'Only {0}: {1}': 'Tik {0}: {1}',
+  'You both, {0}: {1}': 'Abiem, {0}: {1}',
+  'Added by {0}': 'Pridėjo {0}',
 
   // Set-up
   'What are you training for?': 'Koks tavo tikslas?',
@@ -2411,6 +2870,7 @@ class _SetupScreenState extends State<SetupScreen> {
   final goalKey = GlobalKey();
   final bodyKey = GlobalKey();
   final activityKey = GlobalKey();
+  final name = TextEditingController();
   final age = TextEditingController();
   final height = TextEditingController();
   final weight = TextEditingController();
@@ -2422,6 +2882,7 @@ class _SetupScreenState extends State<SetupScreen> {
 
   @override
   void dispose() {
+    name.dispose();
     age.dispose();
     height.dispose();
     weight.dispose();
@@ -2445,6 +2906,7 @@ class _SetupScreenState extends State<SetupScreen> {
       return;
     }
     app.setUp(
+      name: name.text.trim(),
       goal: goal!,
       sex: sex!,
       age: parseNumber(age.text)!.floor(),
@@ -2508,6 +2970,8 @@ class _SetupScreenState extends State<SetupScreen> {
                 const SizedBox(height: 4),
                 const Tr('Used to work out your daily calories.',
                     style: _small),
+                const SizedBox(height: 12),
+                NameField(controller: name),
                 const SizedBox(height: 12),
                 Segments(
                   labels: [for (final x in Sex.values) x.label],
@@ -3861,12 +4325,18 @@ Future<void> addAmount(BuildContext context, FoodList list, DateTime day,
     AmountSheet(
       food: food,
       grams: app.usualAmount(food),
+      shared: list == FoodList.plan && app.hasPartner,
+      // With a partner, planned food starts out as for both of you.
+      partnerGrams: list == FoodList.plan && app.hasPartner
+          ? app.usualAmount(food)
+          : 0,
       action: list == FoodList.eaten
           ? t('Add to ${meal.label.toLowerCase()}')
           : t('Plan for ${meal.label.toLowerCase()}'),
-      onSave: (g) => app.change(() =>
-          (list == FoodList.eaten ? app.eaten : app.plan)
-              .add(FoodEntry(day, meal, food, g))),
+      onSave: (g, theirs) => app.change(() =>
+          (list == FoodList.eaten ? app.eaten : app.plan).add(FoodEntry(
+              day, meal, food, g,
+              partnerGrams: theirs, by: app.uid))),
     ),
   );
 
@@ -3966,7 +4436,8 @@ class _FoodScreenState extends State<FoodScreen> {
             onPressed: () {
               app.change(() => app.plan.addAll([
                     for (final e in entries)
-                      FoodEntry(tomorrow, e.meal, e.food, e.grams),
+                      FoodEntry(tomorrow, e.meal, e.food, e.grams,
+                          partnerGrams: e.partnerGrams, by: app.uid),
                   ]));
               move(1);
             },
@@ -4103,6 +4574,24 @@ class _MealSection extends StatelessWidget {
   final FoodList list;
   final List<FoodEntry> entries;
 
+  /// Your amount, then in a shared plan who it is for and who added it.
+  String _describe(FoodEntry e) {
+    final mine = t('{0}, {1} g protein',
+        [e.food.amountText(e.grams), whole(e.protein)]);
+    if (list == FoodList.eaten || app.household == null) return mine;
+    final theirs = e.food.amountText(e.partnerGrams);
+    return [
+      if (e.grams > 0) mine,
+      if (e.grams <= 0)
+        t('Only {0}: {1}', [app.partnerName, theirs])
+      else if (e.partnerGrams > 0)
+        t('You both, {0}: {1}', [app.partnerName, theirs])
+      else if (app.hasPartner)
+        t('Only you'),
+      t('Added by {0}', [app.nameOf(e.by)]),
+    ].join('\n');
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = watch(context);
@@ -4110,7 +4599,7 @@ class _MealSection extends StatelessWidget {
     final planned = [
       if (eating && entries.isEmpty)
         for (final e in app.foodOn(app.plan, day))
-          if (e.meal == meal) e,
+          if (e.meal == meal && e.grams > 0) e,
     ];
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Padding(
@@ -4143,10 +4632,12 @@ class _MealSection extends StatelessWidget {
             ),
             const SizedBox(width: 12),
             OutlinedButton(
-              onPressed: () => app.change(() => app.eaten.addAll([
-                    for (final e in planned)
-                      FoodEntry(day, meal, e.food, e.grams),
-                  ])),
+              onPressed: () => app.change(() {
+                for (final e in planned) {
+                  app.eaten.add(FoodEntry(day, meal, e.food, e.grams));
+                  e.used = true;
+                }
+              }),
               child: const Tr('Log as eaten'),
             ),
           ]),
@@ -4160,16 +4651,22 @@ class _MealSection extends StatelessWidget {
       for (final e in entries)
         LineRow(
           title: e.food.name,
-          subtitle: t('{0}, {1} g protein',
-              [e.food.amountText(e.grams), whole(e.protein)]),
-          trailing: Tr('${whole(e.kcal)} kcal', style: display(20)),
+          subtitle: _describe(e),
+          trailing: e.grams > 0
+              ? Tr('${whole(e.kcal)} kcal', style: display(20))
+              : null,
           onTap: () => showSheet(
             context,
             AmountSheet(
               food: e.food,
               grams: e.grams,
+              partnerGrams: e.partnerGrams,
+              shared: !eating && app.hasPartner,
               action: 'Save amount',
-              onSave: (g) => app.change(() => e.grams = g),
+              onSave: (g, theirs) => app.change(() {
+                e.grams = g;
+                e.partnerGrams = theirs;
+              }),
               onRemove: () => app.change(
                   () => (eating ? app.eaten : app.plan).remove(e)),
             ),
@@ -4294,7 +4791,7 @@ class _MealEditorState extends State<MealEditor> {
         food: food,
         grams: food.portion,
         action: 'Add to meal',
-        onSave: (g) => setState(() => items.add(Part(food, g))),
+        onSave: (g, _) => setState(() => items.add(Part(food, g))),
       ),
     );
   }
@@ -4351,7 +4848,7 @@ class _MealEditorState extends State<MealEditor> {
                 food: p.food,
                 grams: p.grams,
                 action: 'Save amount',
-                onSave: (g) => setState(() => p.grams = g),
+                onSave: (g, _) => setState(() => p.grams = g),
                 onRemove: () => setState(() => items.remove(p)),
               ),
             ),
@@ -4416,80 +4913,137 @@ class AmountSheet extends StatefulWidget {
     required this.action,
     required this.onSave,
     this.onRemove,
+    this.partnerGrams = 0,
+    this.shared = false,
   });
   final Food food;
   final double grams;
+  final double partnerGrams;
+
+  /// Asks who it is for. Only for the plan, once a partner has joined.
+  final bool shared;
   final String action;
-  final ValueChanged<double> onSave;
+
+  /// Your amount and your partner's. Zero means not for that person.
+  final void Function(double grams, double partnerGrams) onSave;
   final VoidCallback? onRemove;
   @override
   State<AmountSheet> createState() => _AmountSheetState();
 }
 
 class _AmountSheetState extends State<AmountSheet> {
-  late double grams = widget.grams;
+  static const _me = 0, _partner = 1, _both = 2;
 
-  @override
-  Widget build(BuildContext context) {
+  late double grams = widget.grams > 0 ? widget.grams : widget.food.portion;
+  late double theirs =
+      widget.partnerGrams > 0 ? widget.partnerGrams : grams;
+  late int who = widget.partnerGrams <= 0
+      ? _me
+      : widget.grams > 0
+          ? _both
+          : _partner;
+
+  Widget _stepper(double value, ValueChanged<double> onChanged) {
     final f = widget.food;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Tr(f.name, style: display(28)),
-        const SizedBox(height: 4),
-        Tr(
-            t('{0} kcal, {1} g protein', [
-              whole(f.kcal * grams / 100),
-              whole(f.protein * grams / 100),
-            ]),
-            style: _body),
-        if (f.isMeal)
-          Tr(
-              [
-                for (final p in f.parts)
-                  '${t(p.food.name)} ${amount(p.grams * grams / f.portion)}',
-              ].join(', '),
-              style: _small),
-        const SizedBox(height: 16),
-        if (f.isMeal)
-          BigStepper(
+    return f.isMeal
+        ? BigStepper(
             label: 'Servings',
-            value: grams / f.portion,
-            unit: noun(grams / f.portion, 'serving'),
+            value: value / f.portion,
+            unit: noun(value / f.portion, 'serving'),
             step: .5,
             min: .25,
             max: 20,
-            onChanged: (v) => setState(() => grams = v * f.portion),
+            onChanged: (v) => onChanged(v * f.portion),
           )
-        else
-          BigStepper(
+        : BigStepper(
             label: 'Amount',
-            value: grams,
+            value: value,
             unit: 'g',
             step: 10,
             min: 1,
             max: 2000,
-            onChanged: (v) => setState(() => grams = v),
-          ),
-        const SizedBox(height: 16),
-        FilledButton(
-          onPressed: () {
-            Navigator.pop(context);
-            widget.onSave(grams);
-          },
-          child: Tr(widget.action),
-        ),
-        if (widget.onRemove != null)
-          TextButton(
+            onChanged: onChanged,
+          );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final f = widget.food;
+    final mine = !widget.shared || who != _partner;
+    final shown = mine ? grams : theirs;
+    // What has to be cooked.
+    final total = !widget.shared
+        ? grams
+        : (who != _partner ? grams : 0) + (who != _me ? theirs : 0);
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Tr(f.name, style: display(28)),
+          const SizedBox(height: 4),
+          Tr(
+              t('{0} kcal, {1} g protein', [
+                whole(f.kcal * shown / 100),
+                whole(f.protein * shown / 100),
+              ]),
+              style: _body),
+          if (f.isMeal)
+            Tr(
+                [
+                  for (final p in f.parts)
+                    '${t(p.food.name)} ${amount(p.grams * total / f.portion)}',
+                ].join(', '),
+                style: _small),
+          const SizedBox(height: 16),
+          if (widget.shared) ...[
+            const Tr('Who is it for?', style: _small),
+            const SizedBox(height: 6),
+            Segments(
+              labels: ['Me', app.partnerName, 'Both'],
+              selected: who,
+              onChanged: (i) => setState(() => who = i),
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (mine) ...[
+            if (widget.shared && who == _both)
+              Tr('You', style: _bodyBold),
+            _stepper(grams, (v) => setState(() => grams = v)),
+          ],
+          if (widget.shared && who != _me) ...[
+            if (who == _both) ...[
+              const SizedBox(height: 8),
+              Tr(app.partnerName, style: _bodyBold),
+            ],
+            _stepper(theirs, (v) => setState(() => theirs = v)),
+          ],
+          const SizedBox(height: 16),
+          FilledButton(
             onPressed: () {
               Navigator.pop(context);
-              widget.onRemove!();
+              widget.onSave(
+                !widget.shared || who != _partner ? grams : 0,
+                !widget.shared
+                    ? widget.partnerGrams
+                    : who == _me
+                        ? 0
+                        : theirs,
+              );
             },
-            style: TextButton.styleFrom(foregroundColor: C.plateRed),
-            child: const Tr('Remove'),
+            child: Tr(widget.action),
           ),
-      ],
+          if (widget.onRemove != null)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(context);
+                widget.onRemove!();
+              },
+              style: TextButton.styleFrom(foregroundColor: C.plateRed),
+              child: const Tr('Remove'),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -4651,12 +5205,10 @@ class ShoppingScreen extends StatefulWidget {
 }
 
 class _ShoppingScreenState extends State<ShoppingScreen> {
-  final got = <String>{};
-
-  Future<void> copy(Map<Food, double> items) async {
+  Future<void> copy(List<ShoppingItem> items) async {
     final text = [
-      for (final e in items.entries)
-        if (!got.contains(e.key.name)) '${t(e.key.name)}, ${amount(e.value)}',
+      for (final i in items)
+        if (!i.ticked) '${t(i.food.name)}, ${amount(i.open)}',
     ].join('\n');
     String result;
     try {
@@ -4667,6 +5219,12 @@ class _ShoppingScreenState extends State<ShoppingScreen> {
     }
     if (mounted) toast(context, result);
   }
+
+  void tick(ShoppingItem item, bool on) => app.change(() {
+        for (final e in item.entries) {
+          on ? e.bought.add(item.food.name) : e.bought.remove(item.food.name);
+        }
+      });
 
   @override
   Widget build(BuildContext context) {
@@ -4699,21 +5257,26 @@ class _ShoppingScreenState extends State<ShoppingScreen> {
                         ]),
               style: _body),
         ),
-        for (final e in items.entries)
+        for (final i in items)
           CheckboxListTile(
             contentPadding: _gutter,
             controlAffinity: ListTileControlAffinity.leading,
             activeColor: C.blue,
-            value: got.contains(e.key.name),
-            onChanged: (v) => setState(() =>
-                v! ? got.add(e.key.name) : got.remove(e.key.name)),
-            title: Tr(e.key.name,
-                style: got.contains(e.key.name)
+            value: i.ticked,
+            onChanged: (v) => tick(i, v!),
+            title: Tr(i.food.name,
+                style: i.ticked
                     ? _body.copyWith(
                         color: C.muted,
                         decoration: TextDecoration.lineThrough)
                     : _bodyBold),
-            secondary: Tr(amount(e.value), style: display(20)),
+            subtitle: app.household == null
+                ? null
+                : Tr(
+                    t('Added by {0}',
+                        [{for (final by in i.by) app.nameOf(by)}.join(', ')]),
+                    style: _small),
+            secondary: Tr(amount(i.shown), style: display(20)),
           ),
         const SectionTitle('Barbora'),
         const Padding(
@@ -5181,8 +5744,10 @@ class ProfileScreen extends StatelessWidget {
     final ok = await confirm(
       context,
       title: 'Clear sample data?',
-      text:
-          'This removes every workout, meal and all history, including anything you added. Your profile and latest check-in stay.',
+      text: [
+        t('This removes every workout, meal and all history, including anything you added. Your profile and latest check-in stay.'),
+        if (app.household != null) t('The shared meal plan stays.'),
+      ].join(' '),
       action: 'Clear sample data',
       cancel: 'Keep it',
     );
@@ -5197,6 +5762,22 @@ class ProfileScreen extends StatelessWidget {
     return SafeArea(
       child: ListView(children: [
         const PageTitle('Profile'),
+        LineRow(
+          title: 'Your name',
+          trailing: Tr(app.name.isEmpty ? 'Add' : app.name,
+              style: display(20)),
+          onTap: () => showSheet(context, const NameSheet()),
+        ),
+        LineRow(
+          title: 'Link partner',
+          subtitle: app.household == null
+              ? 'Not linked'
+              : app.partnerId == null
+                  ? 'Waiting for your partner to join'
+                  : t('Linked with {0}', [app.partnerName]),
+          trailing: chevron,
+          onTap: () => push(context, const PartnerScreen()),
+        ),
         LineRow(
           title: 'Goal',
           subtitle: app.goal.detail,
@@ -5424,6 +6005,357 @@ class _NumberSheetState extends State<NumberSheet> {
               },
               child: Tr('Save ${widget.label.toLowerCase()}'),
             ),
+          ],
+        ),
+      );
+}
+
+class NameField extends StatelessWidget {
+  const NameField({super.key, required this.controller});
+  final TextEditingController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    watch(context);
+    return TextFormField(
+      controller: controller,
+      textCapitalization: TextCapitalization.words,
+      maxLength: 30,
+      decoration:
+          InputDecoration(labelText: t('Your name'), counterText: ''),
+      validator: (v) =>
+          (v ?? '').trim().isEmpty ? t('Enter your name') : null,
+    );
+  }
+}
+
+class NameSheet extends StatefulWidget {
+  const NameSheet({super.key});
+  @override
+  State<NameSheet> createState() => _NameSheetState();
+}
+
+class _NameSheetState extends State<NameSheet> {
+  final form = GlobalKey<FormState>();
+  final name = TextEditingController(text: app.name);
+
+  @override
+  void dispose() {
+    name.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Form(
+        key: form,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            NameField(controller: name),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: () {
+                if (!form.currentState!.validate()) return;
+                app.change(() => app.name = name.text.trim());
+                Navigator.pop(context);
+              },
+              child: const Tr('Save name'),
+            ),
+          ],
+        ),
+      );
+}
+
+class PartnerScreen extends StatefulWidget {
+  const PartnerScreen({super.key});
+  @override
+  State<PartnerScreen> createState() => _PartnerScreenState();
+}
+
+class _PartnerScreenState extends State<PartnerScreen> {
+  final form = GlobalKey<FormState>();
+  final name = TextEditingController(text: app.name);
+  final code = TextEditingController();
+  String? invite; // the code to give your partner
+  String? error;
+  bool busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // To show which account you are signed in to.
+    if (kIsWeb && app.uid != null) {
+      cloud.ready().then((_) {
+        if (mounted) setState(() {});
+      }, onError: (Object e) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    name.dispose();
+    code.dispose();
+    super.dispose();
+  }
+
+  /// Runs something that needs the internet, showing what went wrong.
+  Future<void> run(Future<void> Function() action) async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    link.problem.value = null;
+    try {
+      await action();
+    } catch (e) {
+      debugPrint('Sharing: $e');
+      error = problemText(e);
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  /// Your partner sees your name, so there has to be one.
+  bool saveName() {
+    if (app.name.isNotEmpty) return true;
+    if (!form.currentState!.validate()) return false;
+    app.change(() => app.name = name.text.trim());
+    return true;
+  }
+
+  Future<void> unlink() async {
+    final ok = await confirm(
+      context,
+      title: 'Unlink from your partner?',
+      text: 'You keep your own planned meals. The shared plan stops updating.',
+      action: 'Unlink',
+      cancel: 'Keep it',
+    );
+    if (!ok || !mounted) return;
+    await run(() async {
+      await link.unlink();
+      invite = null;
+    });
+  }
+
+  Future<void> account({required bool saving}) async {
+    final message = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (context) => Padding(
+        padding: EdgeInsets.fromLTRB(
+            20, 0, 20, 20 + MediaQuery.viewInsetsOf(context).bottom),
+        child: AccountSheet(saving: saving),
+      ),
+    );
+    if (message == null || !mounted) return;
+    setState(() {});
+    toast(context, message);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = watch(context);
+    final linked = app.household != null;
+    final email = kIsWeb ? cloud.email : null;
+    Widget padded(Widget child) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 8), child: child);
+    return Scaffold(
+      appBar: AppBar(title: const Tr('Partner')),
+      body: ListView(children: [
+        if (!kIsWeb)
+          padded(const Tr('Linking works in the web version for now.',
+              style: _body))
+        else ...[
+          padded(Tr(
+              !linked
+                  ? 'Plan meals and shop together. You share the meal plan and shopping list. Workouts, weight and what you eat stay on this phone.'
+                  : app.partnerId == null
+                      ? 'Waiting for your partner to join'
+                      : t('Linked with {0}', [app.partnerName]),
+              style: linked ? display(26) : _body)),
+          ValueListenableBuilder<String?>(
+            valueListenable: link.problem,
+            builder: (context, problem, _) => (error ?? problem) == null
+                ? const SizedBox.shrink()
+                : padded(Tr(error ?? problem!,
+                    style: _body.copyWith(color: C.plateRed))),
+          ),
+          if (app.name.isEmpty)
+            padded(Form(key: form, child: NameField(controller: name))),
+          if (app.partnerId == null) ...[
+            if (invite != null) ...[
+              padded(const Tr(
+                  'Send this code to your partner. It works once, for 24 hours.',
+                  style: _body)),
+              padded(SelectableText(
+                  '${invite!.substring(0, 4)}-${invite!.substring(4)}',
+                  style: display(44))),
+              padded(OutlinedButton(
+                onPressed: () async {
+                  try {
+                    await Clipboard.setData(ClipboardData(text: invite!));
+                    if (context.mounted) toast(context, 'Code copied');
+                  } catch (_) {
+                    if (context.mounted) {
+                      toast(context,
+                          'Allow clipboard access, then copy again');
+                    }
+                  }
+                },
+                child: const Tr('Copy code'),
+              )),
+            ],
+            padded(FilledButton(
+              onPressed: busy
+                  ? null
+                  : () {
+                      if (!saveName()) return;
+                      run(() async => invite = await link.invite());
+                    },
+              child: Tr(linked ? 'New invite code' : 'Create invite code'),
+            )),
+          ],
+          if (!linked) ...[
+            const SectionTitle('Got a code from your partner?'),
+            padded(TextField(
+              controller: code,
+              textCapitalization: TextCapitalization.characters,
+              autocorrect: false,
+              decoration: InputDecoration(labelText: t('Invite code')),
+            )),
+            padded(OutlinedButton(
+              onPressed: busy
+                  ? null
+                  : () {
+                      if (!saveName()) return;
+                      run(() => link.join(code.text));
+                    },
+              child: const Tr('Join'),
+            )),
+          ],
+          const SectionTitle('Account'),
+          if (email != null)
+            padded(Tr(t('Signed in as {0}', [email]), style: _body))
+          else ...[
+            if (app.uid != null)
+              LineRow(
+                title: 'Save your account',
+                subtitle: 'So you can get the shared plan back on a new phone',
+                onTap: () => account(saving: true),
+              ),
+            if (!linked)
+              LineRow(
+                title: 'Sign in',
+                subtitle: 'If you saved an account before',
+                onTap: () => account(saving: false),
+              ),
+          ],
+          if (linked)
+            padded(TextButton(
+              onPressed: busy ? null : unlink,
+              style: TextButton.styleFrom(foregroundColor: C.plateRed),
+              child: const Tr('Unlink'),
+            )),
+          const SizedBox(height: 32),
+        ],
+      ]),
+    );
+  }
+}
+
+/// Email and password, to save an account or sign in to one.
+class AccountSheet extends StatefulWidget {
+  const AccountSheet({super.key, required this.saving});
+  final bool saving;
+  @override
+  State<AccountSheet> createState() => _AccountSheetState();
+}
+
+class _AccountSheetState extends State<AccountSheet> {
+  final email = TextEditingController();
+  final password = TextEditingController();
+  String? message;
+  bool busy = false;
+
+  @override
+  void dispose() {
+    email.dispose();
+    password.dispose();
+    super.dispose();
+  }
+
+  /// Closes the sheet with what it returns, or stays open with a message.
+  Future<void> run(Future<String?> Function() action) async {
+    setState(() {
+      busy = true;
+      message = null;
+    });
+    try {
+      final done = await action();
+      if (!mounted) return;
+      if (done != null) return Navigator.pop(context, done);
+      message = 'Check your email for a link to set a new password.';
+    } catch (e) {
+      debugPrint('Account: $e');
+      message = problemText(e);
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<String> submit() async {
+    final address = email.text.trim();
+    if (widget.saving) {
+      await cloud.saveAccount(address, password.text);
+      return 'Account saved';
+    }
+    final linked = await link.signInToAccount(address, password.text);
+    return linked
+        ? t('Signed in as {0}', [address])
+        : 'Signed in. This account isn’t linked to anyone yet.';
+  }
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Tr(widget.saving ? 'Save your account' : 'Sign in',
+                style: display(28)),
+            const SizedBox(height: 16),
+            TextField(
+              controller: email,
+              keyboardType: TextInputType.emailAddress,
+              autocorrect: false,
+              decoration: InputDecoration(labelText: t('Email')),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: password,
+              obscureText: true,
+              decoration: InputDecoration(labelText: t('Password')),
+            ),
+            if (message != null) ...[
+              const SizedBox(height: 12),
+              Tr(message!, style: _body),
+            ],
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: busy ? null : () => run(submit),
+              child: Tr(widget.saving ? 'Save your account' : 'Sign in'),
+            ),
+            if (!widget.saving)
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => run(() async {
+                          await cloud.resetPassword(email.text.trim());
+                          return null;
+                        }),
+                child: const Tr('Forgot password?'),
+              ),
           ],
         ),
       );
