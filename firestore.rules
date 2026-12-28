@@ -58,6 +58,9 @@ service cloud.firestore {
       match /plan/{entry} {
         allow read, write: if isMember(id);
       }
+      match /meals/{meal} {
+        allow read, write: if isMember(id);
+      }
     }
 
     // A code can be looked up by someone who has it, never listed.

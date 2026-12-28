@@ -1,5 +1,5 @@
-// The Firebase side of partner linking: signing in, invite codes and the shared
-// meal plan. Nothing here runs until someone links a partner.
+// The Firebase side of partner linking: signing in, invite codes, and the shared
+// meal plan and meals. Nothing is stored there until someone links a partner.
 //
 // Who may read and change what is decided by firestore.rules.
 
@@ -58,7 +58,8 @@ typedef Household = ({List<String> members, Map<String, String> names});
 class Cloud {
   Future<void>? _starting;
   FirebaseApp? _firebase;
-  late FirebaseAuth _auth;
+  FirebaseAuth? _signIn;
+  FirebaseAuth get _auth => _signIn!;
   late FirebaseFirestore _db;
 
   Future<void> ready() async {
@@ -73,7 +74,7 @@ class Cloud {
   Future<void> _start() async {
     _firebase ??= await Firebase.initializeApp(options: _options)
         .timeout(const Duration(seconds: 20));
-    _auth = FirebaseAuth.instanceFor(app: _firebase!);
+    _signIn = FirebaseAuth.instanceFor(app: _firebase!);
     _db = FirebaseFirestore.instanceFor(app: _firebase!);
     // Changes made offline are kept and sent later.
     _db.settings = const Settings(persistenceEnabled: true);
@@ -82,8 +83,8 @@ class Cloud {
 
   // Signing in. These need [ready] first.
 
-  String? get uid => _starting == null ? null : _auth.currentUser?.uid;
-  String? get email => _starting == null ? null : _auth.currentUser?.email;
+  String? get uid => _signIn?.currentUser?.uid;
+  String? get email => _signIn?.currentUser?.email;
 
   /// Signs in without an account, unless already signed in.
   Future<String> signIn() async {
@@ -119,6 +120,8 @@ class Cloud {
       _db.collection('households').doc(id);
   CollectionReference<Map<String, dynamic>> _plan(String id) =>
       _home(id).collection('plan');
+  CollectionReference<Map<String, dynamic>> _meals(String id) =>
+      _home(id).collection('meals');
 
   static const _server = GetOptions(source: Source.server);
   static const _wait = Duration(seconds: 20);
@@ -206,6 +209,10 @@ class Cloud {
       await batch.commit().timeout(_wait);
     }
     if (last) {
+      final meals = await _meals(household).get(_server).timeout(_wait);
+      for (final doc in meals.docs) {
+        await doc.reference.delete().timeout(_wait);
+      }
       await _home(household).delete().timeout(_wait);
     } else {
       await _home(household).update({
@@ -234,7 +241,19 @@ class Cloud {
       .where((s) => !s.metadata.isFromCache)
       .map((s) => {for (final d in s.docs) d.id: d.data()});
 
-  // Changing the plan. Offline, these finish only once back online.
+  Stream<Map<String, Map<String, dynamic>>> meals(String id) => _meals(id)
+      .snapshots(includeMetadataChanges: true)
+      .where((s) => !s.metadata.isFromCache)
+      .map((s) => {for (final d in s.docs) d.id: d.data()});
+
+  // Changing the plan and meals. Offline, these finish only once back online.
+
+  Future<void> saveMeal(
+          String household, String id, Map<String, Object?> data) =>
+      _meals(household).doc(id).set(data);
+
+  Future<void> removeMeal(String household, String id) =>
+      _meals(household).doc(id).delete();
 
   // Merged: after linking again this phone may re-send a meal you both had, and
   // that mustn't wipe your partner's amount.

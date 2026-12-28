@@ -286,7 +286,7 @@ enum Meal {
 /// editing a meal leaves the days you already logged as they were.
 class Food {
   const Food(this.name, this.kcal, this.protein, this.portion,
-      {this.parts = const [], this.servings = 1});
+      {this.parts = const [], this.servings = 1, this.id, this.by});
 
   factory Food.meal(String name, List<Part> items, int servings) {
     final grams = items.fold(0.0, (n, p) => n + p.grams);
@@ -309,6 +309,13 @@ class Food {
   final double portion; // grams suggested the first time
   final List<Part> parts;
   final int servings; // how many the recipe makes
+
+  // Your saved meals only.
+  final String? id; // stays the same when the recipe is edited
+  final String? by; // who added it; null means you, before linking
+
+  Food tagged(String id, String? by) => Food(name, kcal, protein, portion,
+      parts: parts, servings: servings, id: id, by: by);
 
   bool get isMeal => parts.isNotEmpty;
   double get portionKcal => kcal * portion / 100;
@@ -442,6 +449,7 @@ class AppState extends ChangeNotifier {
 
   /// The shared plan as the database has it, so only changes are sent.
   Map<String, dynamic> synced = {};
+  Map<String, dynamic> syncedMeals = {}; // the same, for My meals
 
   bool get hasPartner => household != null && partnerId != null;
   String get partnerName => names[partnerId] ?? 'Partner';
@@ -490,17 +498,21 @@ class AppState extends ChangeNotifier {
   ];
   final List<Food> meals = [];
 
-  void saveMeal(Food? old, Food meal) => change(() {
-        if (old == null) {
+  void saveMeal(Food? old, Food recipe) => change(() {
+        final meal = recipe.tagged(old?.id ?? newId(), old == null ? uid : old.by);
+        // Found by id: your partner may have changed it while you were editing.
+        final i = old == null ? -1 : meals.indexWhere((m) => m.id == old.id);
+        if (i < 0) {
           meals.add(meal);
           return;
         }
-        meals[meals.indexOf(old)] = meal;
+        final before = meals[i];
+        meals[i] = meal;
         // Plans follow the new recipe. What you already ate doesn't.
         for (final e in plan) {
-          if (e.food != old) continue;
-          e.grams = e.grams / old.portion * meal.portion;
-          e.partnerGrams = e.partnerGrams / old.portion * meal.portion;
+          if (!identical(e.food, before) && !identical(e.food, old)) continue;
+          e.grams = e.grams / e.food.portion * meal.portion;
+          e.partnerGrams = e.partnerGrams / e.food.portion * meal.portion;
           e.food = meal;
         }
       });
@@ -621,6 +633,41 @@ class AppState extends ChangeNotifier {
         body.add(BodyEntry(now, weight, waist));
       });
 
+  /// Forgets everything, back to the setup screen.
+  void reset() => change(() {
+        final fresh = AppState();
+        ready = false;
+        name = '';
+        uid = household = partnerId = null;
+        names = {};
+        synced = {};
+        syncedMeals = {};
+        goal = fresh.goal;
+        height = fresh.height;
+        sex = fresh.sex;
+        activity = fresh.activity;
+        _age = fresh._age;
+        _ageSetOn = fresh._ageSetOn;
+        kcalOverride = null;
+        hasSample = false;
+        lang = fresh.lang;
+        picked = null;
+        draft = null;
+        library
+          ..clear()
+          ..addAll(fresh.library);
+        foods
+          ..clear()
+          ..addAll(fresh.foods);
+        workouts.clear();
+        sessions.clear();
+        body.clear();
+        meals.clear();
+        eaten.clear();
+        plan.clear();
+        _received.clear();
+      });
+
   void clearSample() => change(() {
         final last = body.last;
         workouts.clear();
@@ -628,7 +675,8 @@ class AppState extends ChangeNotifier {
         eaten.clear();
         // A shared plan stays: it isn't only yours.
         plan.removeWhere((e) => household == null || e.sample);
-        meals.clear();
+        // Shared meals stay too.
+        if (household == null) meals.clear();
         body
           ..clear()
           ..add(last);
@@ -842,6 +890,8 @@ class AppState extends ChangeNotifier {
         'portion': f.portion,
         'parts': parts,
         'servings': f.servings,
+        if (f.id != null) 'id': f.id,
+        if (f.by != null) 'by': f.by,
       });
       return ids[f] = table.length - 1;
     }
@@ -884,6 +934,7 @@ class AppState extends ChangeNotifier {
       'partnerId': partnerId,
       'names': names,
       'synced': synced,
+      'syncedMeals': syncedMeals,
       'goal': goal.name,
       'sex': sex.name,
       'activity': activity.name,
@@ -940,6 +991,7 @@ class AppState extends ChangeNotifier {
         ]);
 
     final table = <Food>[];
+    final isSavedMeal = {for (final i in m['meals'] as List) i as int};
     for (final f in m['foodTable'] as List) {
       table.add(Food(
         f['name'] as String,
@@ -951,6 +1003,10 @@ class AppState extends ChangeNotifier {
             Part(table[p[0] as int], number(p[1])),
         ],
         servings: f['servings'] as int,
+        // Meals saved before they were shared have no id yet.
+        id: f['id'] as String? ??
+            (isSavedMeal.contains(table.length) ? newId() : null),
+        by: f['by'] as String?,
       ));
     }
     List<Food> foodList(Object? ids) =>
@@ -1019,6 +1075,8 @@ class AppState extends ChangeNotifier {
     partnerId = m['partnerId'] as String?;
     names = Map<String, String>.from(m['names'] as Map? ?? const {});
     synced = Map<String, dynamic>.from(m['synced'] as Map? ?? const {});
+    syncedMeals =
+        Map<String, dynamic>.from(m['syncedMeals'] as Map? ?? const {});
     goal = newGoal;
     sex = newSex;
     activity = newActivity;
@@ -1114,7 +1172,7 @@ class AppState extends ChangeNotifier {
       Part(_cheese, 160),
       Part(_chicken, 500),
       Part(_milk, 300),
-    ], 4));
+    ], 4).tagged(newId(), null));
     for (var d = -7; d <= 4; d++) {
       final day = DateTime(now.year, now.month, now.day + d);
       _sampleDays[(d + 8) % 2].forEach((meal, items) {
@@ -1163,10 +1221,9 @@ Map<String, Object?> foodDoc(Food f) => {
 
 final _received = <String, Food>{};
 
-/// The food you already have that is just like this one, or else a new one.
-Food foodFromDoc(Map<dynamic, dynamic> d) {
+Food _readFood(Map<dynamic, dynamic> d, {String? id, String? by}) {
   double number(Object? v) => (v as num).toDouble();
-  final food = Food(
+  return Food(
     d['name'] as String,
     number(d['kcal']),
     number(d['protein']),
@@ -1176,7 +1233,17 @@ Food foodFromDoc(Map<dynamic, dynamic> d) {
       for (final p in d['parts'] as List)
         Part(foodFromDoc(p as Map), number(p['grams'])),
     ],
+    id: id,
+    by: by,
   );
+}
+
+/// A saved meal as the database holds it.
+Map<String, Object?> mealDoc(Food m) => {...foodDoc(m), 'by': m.by ?? app.uid};
+
+/// The food you already have that is just like this one, or else a new one.
+Food foodFromDoc(Map<dynamic, dynamic> d) {
+  final food = _readFood(d);
   final key = jsonEncode(foodDoc(food));
   for (final f in [...app.meals, ...app.foods]) {
     if (jsonEncode(foodDoc(f)) == key) return f;
@@ -1184,15 +1251,16 @@ Food foodFromDoc(Map<dynamic, dynamic> d) {
   return _received[key] ??= food;
 }
 
-/// Adds a partner's meal or food to yours, so you can use it again.
+/// Adds the foods in something your partner made to yours, so you can use
+/// them too. Meals themselves are shared separately.
 void _keep(Food food) {
   for (final p in food.parts) {
     _keep(p.food);
   }
-  final list = food.isMeal ? app.meals : app.foods;
+  if (food.isMeal) return;
   final known = [...app.meals, ...app.foods]
       .any((f) => f.name.toLowerCase() == food.name.toLowerCase());
-  if (!known) list.add(food);
+  if (!known) app.foods.add(food);
 }
 
 /// A planned entry as the database holds it, with amounts kept per person.
@@ -1210,11 +1278,13 @@ Map<String, Object?> planDoc(FoodEntry e) => {
       'used': e.used,
     };
 
-/// Keeps the meal plan the same as the shared one.
+/// Keeps the meal plan and My meals the same as the shared ones.
 class PartnerLink {
   StreamSubscription<Household>? _household;
   StreamSubscription<Map<String, Map<String, dynamic>>>? _plan;
+  StreamSubscription<Map<String, Map<String, dynamic>>>? _meals;
   Map<String, Map<String, dynamic>>? _remote;
+  Map<String, Map<String, dynamic>>? _remoteMeals;
   bool _starting = false;
 
   /// What went wrong, if anything, to show on the partner screen.
@@ -1251,9 +1321,12 @@ class PartnerLink {
   void stop() {
     _household?.cancel();
     _plan?.cancel();
+    _meals?.cancel();
     _household = null;
     _plan = null;
+    _meals = null;
     _remote = null;
+    _remoteMeals = null;
   }
 
   void _listen(String id) {
@@ -1278,6 +1351,10 @@ class PartnerLink {
       _plan ??= cloud.plan(id).listen((docs) {
         _remote = docs;
         app.change(_apply);
+      }, onError: _failed);
+      _meals ??= cloud.meals(id).listen((docs) {
+        _remoteMeals = docs;
+        app.change(_applyMeals);
       }, onError: _failed);
     }, onError: _failed);
   }
@@ -1322,6 +1399,69 @@ class PartnerLink {
       ..clear()
       ..addAll(plan);
     app.synced = synced;
+    _relink();
+  }
+
+  /// Brings in your partner's changes to meals, keeping what you changed here
+  /// and haven't sent yet.
+  void _applyMeals() {
+    final docs = _remoteMeals;
+    if (docs == null) return;
+    final base = app.syncedMeals; // what was shared before these changes
+    final local = {for (final m in app.meals) m.id!: m};
+    final synced = <String, dynamic>{};
+    final meals = <Food>[];
+    for (final id in {...local.keys, ...docs.keys}) {
+      final mine = local[id];
+      Food? theirs;
+      final d = docs[id];
+      if (d != null) {
+        try {
+          theirs = _readFood(d, id: id, by: d['by'] as String?);
+          synced[id] = mealDoc(theirs);
+        } catch (e) {
+          debugPrint('Skipped a shared meal: $e');
+          if (mine != null) meals.add(mine);
+          continue;
+        }
+      }
+      if (mine == null) {
+        // New from your partner, unless you have just deleted it.
+        if (theirs != null && !base.containsKey(id)) meals.add(theirs);
+      } else if (jsonEncode(mealDoc(mine)) != jsonEncode(base[id])) {
+        meals.add(mine); // your change, not sent yet
+      } else if (theirs != null) {
+        final same = jsonEncode(mealDoc(mine)) == jsonEncode(synced[id]);
+        meals.add(same ? mine : theirs);
+      } // else your partner deleted it
+    }
+    for (final m in meals) {
+      for (final p in m.parts) {
+        _keep(p.food);
+      }
+    }
+    // The same recipe twice, for example the sample meal on both phones,
+    // becomes one. Both phones keep the same one.
+    final kept = <String, Food>{};
+    for (final m in meals) {
+      final key = jsonEncode(foodDoc(m));
+      final other = kept[key];
+      if (other == null || m.id!.compareTo(other.id!) < 0) kept[key] = m;
+    }
+    app.meals
+      ..clear()
+      ..addAll(meals.where((m) => identical(kept[jsonEncode(foodDoc(m))], m)));
+    app.syncedMeals = synced;
+    _relink();
+  }
+
+  /// Planned meals point at your saved meal with the same recipe, so editing it
+  /// updates them.
+  void _relink() {
+    final saved = {for (final m in app.meals) jsonEncode(foodDoc(m)): m};
+    for (final e in app.plan) {
+      if (e.food.isMeal) e.food = saved[jsonEncode(foodDoc(e.food))] ?? e.food;
+    }
   }
 
   /// Sends what changed on this phone.
@@ -1349,6 +1489,20 @@ class PartnerLink {
       if (!now.containsKey(key)) send(cloud.removeEntry(id, key));
     }
     app.synced = now;
+
+    // Not before the shared meals have been read once: a write the database
+    // refuses must not later look like your partner deleting the meal.
+    if (_remoteMeals == null) return;
+    final meals = {for (final m in app.meals) m.id!: mealDoc(m)};
+    meals.forEach((key, doc) {
+      if (jsonEncode(doc) != jsonEncode(app.syncedMeals[key])) {
+        send(cloud.saveMeal(id, key, doc));
+      }
+    });
+    for (final key in app.syncedMeals.keys) {
+      if (!meals.containsKey(key)) send(cloud.removeMeal(id, key));
+    }
+    app.syncedMeals = meals;
   }
 
   void onChange() {
@@ -1374,6 +1528,13 @@ class PartnerLink {
       app.partnerId = null;
       app.names = {uid: app.name};
       app.synced = {};
+      app.syncedMeals = {};
+      // New ids, so meals you once shared can't write over your partner's
+      // newer versions. Identical ones are merged once both are read.
+      for (var i = 0; i < app.meals.length; i++) {
+        app.meals[i] = app.meals[i].tagged(newId(), app.meals[i].by);
+      }
+      _relink();
     });
     unawaited(start());
   }
@@ -1384,6 +1545,7 @@ class PartnerLink {
     app.household = null;
     app.partnerId = null;
     app.synced = {};
+    app.syncedMeals = {};
     app.plan.removeWhere((e) => e.grams <= 0);
     for (final e in app.plan) {
       e.partnerGrams = 0;
@@ -1476,7 +1638,7 @@ Future<void> saveApp() async {
   _unsaved = true;
   if (_saving) return;
   _saving = true;
-  while (_unsaved) {
+  while (_unsaved && app.ready) {
     _unsaved = false;
     try {
       if (!_diskWorks) throw StateError('Storage is not available');
@@ -1495,6 +1657,18 @@ Future<void> saveApp() async {
     }
   }
   _saving = false;
+}
+
+/// Deletes everything saved on this phone and goes back to the setup screen.
+/// A partner link is ended first, which needs the internet: if that fails,
+/// nothing is deleted. An email login isn't touched.
+Future<void> clearMyData() async {
+  if (app.household != null) await link.unlink();
+  if (_diskWorks) {
+    await _disk.remove(_saveKey);
+    await _disk.remove('${_saveKey}_unreadable');
+  }
+  app.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -1748,9 +1922,9 @@ const _lt = <String, String>{
   'Not linked': 'Nesusieta',
   'Linked with {0}': 'Susieta: {0}',
   'Waiting for your partner to join': 'Laukiama, kol prisijungs partneris',
-  'Plan meals and shop together. You share the meal plan and shopping list. Workouts, weight and what you eat stay on this phone.':
-      'Planuokite valgius ir apsipirkite kartu. Bendri bus tik valgiaraštis ir '
-          'pirkinių sąrašas. Treniruotės, svoris ir tai, ką valgai, lieka '
+  'Plan meals and shop together. You share your meals, the meal plan and the shopping list. Workouts, weight and what you eat stay on this phone.':
+      'Planuokite valgius ir apsipirkite kartu. Bendri bus tik patiekalai, '
+          'valgiaraštis ir pirkinių sąrašas. Treniruotės, svoris ir tai, ką valgai, lieka '
           'šiame telefone.',
   'Create invite code': 'Sukurti pakvietimo kodą',
   'New invite code': 'Naujas pakvietimo kodas',
@@ -1763,8 +1937,8 @@ const _lt = <String, String>{
   'Join': 'Prisijungti',
   'Unlink': 'Atsieti',
   'Unlink from your partner?': 'Atsieti nuo partnerio?',
-  'You keep your own planned meals. The shared plan stops updating.':
-      'Tavo suplanuoti valgiai liks. Bendras planas nebebus atnaujinamas.',
+  'You keep the meals and what you planned for yourself. Sharing stops.':
+      'Patiekalai ir tai, ką suplanavai sau, liks. Bendrinimas sustos.',
   'Linking works in the web version for now.':
       'Kol kas susieti galima tik internetinėje versijoje.',
   'Account': 'Paskyra',
@@ -1782,7 +1956,11 @@ const _lt = <String, String>{
   'Account saved': 'Paskyra išsaugota',
   'Signed in. This account isn’t linked to anyone yet.':
       'Prisijungta. Ši paskyra dar su niekuo nesusieta.',
-  'The shared meal plan stays.': 'Bendras valgiaraštis liks.',
+  'This removes every workout and all history, including anything you added. Your profile, latest check-in, meals and the shared meal plan stay.':
+      'Bus ištrintos visos treniruotės ir istorija, taip pat ir tai, ką '
+          'pridėjai. Profilis, paskutiniai matavimai, patiekalai ir bendras '
+          'valgiaraštis liks.',
+  'It’s removed for your partner too.': 'Jis dings ir partneriui.',
   'You were signed out, so link again.':
       'Buvai atjungtas, todėl susiek iš naujo.',
   'That code doesn’t work. It may be mistyped, used or expired.':
@@ -2071,6 +2249,18 @@ const _lt = <String, String>{
   'Best for Excel and Google Sheets.':
       'Tinka „Excel“ ir „Google“ skaičiuoklėms.',
   'Clear sample data': 'Išvalyti pavyzdinius duomenis',
+  'Clear my data': 'Išvalyti mano duomenis',
+  'Clear your data?': 'Išvalyti tavo duomenis?',
+  'Clearing…': 'Valoma…',
+  'This removes your profile, workouts, weight, food log, meals, meal plan and shopping list from this phone. You can’t undo it.':
+      'Iš šio telefono bus ištrintas profilis, treniruotės, svoris, maisto '
+          'žurnalas, patiekalai, mitybos planas ir pirkinių sąrašas. Atšaukti '
+          'negalėsi.',
+  'You’ll be unlinked from your partner and your amounts leave the shared plan. Shared meals stay with your partner.':
+      'Būsi atsietas nuo partnerio, o tavo porcijos dings iš bendro plano. '
+          'Bendri patiekalai liks partneriui.',
+  'Your email login is kept.': 'El. pašto prisijungimas liks.',
+  'Nothing was cleared.': 'Niekas neištrinta.',
   'Clear sample data?': 'Išvalyti pavyzdinius duomenis?',
   'Start with an empty log': 'Pradėk nuo tuščio žurnalo',
   'This removes every workout, meal and all history, including anything you added. Your profile and latest check-in stay.':
@@ -4713,6 +4903,8 @@ class _MyMeals extends StatelessWidget {
                         t('{0} kcal and {1} g protein per serving',
                       [whole(m.portionKcal), whole(m.portionProtein)]),
                         style: _small),
+                    if (app.household != null)
+                      Tr(t('Added by {0}', [app.nameOf(m.by)]), style: _small),
                   ],
                 ),
               ),
@@ -4760,8 +4952,10 @@ class _MealEditorState extends State<MealEditor> {
 
   void save() {
     final n = typedName(name, widget.meal?.name);
-    final taken = [...app.meals, ...app.foods]
-        .any((f) => f != widget.meal && isNamed(f.name, n));
+    // Keeping its own name is fine, even if your partner has one like it.
+    final renamed = widget.meal == null || !isNamed(widget.meal!.name, n);
+    final taken = renamed &&
+        [...app.meals, ...app.foods].any((f) => isNamed(f.name, n));
     if (n.isEmpty || taken) {
       setState(() => nameError =
           n.isEmpty
@@ -4800,12 +4994,15 @@ class _MealEditorState extends State<MealEditor> {
     final ok = await confirm(
       context,
       title: t('Delete {0}?', [widget.meal!.name]),
-      text: 'Days where you logged or planned it stay as they are.',
+      text: [
+        t('Days where you logged or planned it stay as they are.'),
+        if (app.household != null) t('It’s removed for your partner too.'),
+      ].join(' '),
       action: 'Delete meal',
       cancel: 'Keep it',
     );
     if (!ok || !mounted) return;
-    app.change(() => app.meals.remove(widget.meal));
+    app.change(() => app.meals.removeWhere((m) => m.id == widget.meal!.id));
     Navigator.pop(context);
   }
 
@@ -5744,10 +5941,9 @@ class ProfileScreen extends StatelessWidget {
     final ok = await confirm(
       context,
       title: 'Clear sample data?',
-      text: [
-        t('This removes every workout, meal and all history, including anything you added. Your profile and latest check-in stay.'),
-        if (app.household != null) t('The shared meal plan stays.'),
-      ].join(' '),
+      text: t(app.household == null
+          ? 'This removes every workout, meal and all history, including anything you added. Your profile and latest check-in stay.'
+          : 'This removes every workout and all history, including anything you added. Your profile, latest check-in, meals and the shared meal plan stay.'),
       action: 'Clear sample data',
       cancel: 'Keep it',
     );
@@ -5907,8 +6103,57 @@ class ProfileScreen extends StatelessWidget {
             subtitle: 'Start with an empty log',
             onTap: () => _clear(context),
           ),
+        const SizedBox(height: 24),
+        const ClearDataButton(),
         const SizedBox(height: 32),
       ]),
+    );
+  }
+}
+
+class ClearDataButton extends StatefulWidget {
+  const ClearDataButton({super.key});
+  @override
+  State<ClearDataButton> createState() => _ClearDataButtonState();
+}
+
+class _ClearDataButtonState extends State<ClearDataButton> {
+  bool busy = false;
+
+  Future<void> clear() async {
+    final ok = await confirm(
+      context,
+      title: 'Clear your data?',
+      text: [
+        t('This removes your profile, workouts, weight, food log, meals, meal plan and shopping list from this phone. You can’t undo it.'),
+        if (app.household != null)
+          t('You’ll be unlinked from your partner and your amounts leave the shared plan. Shared meals stay with your partner.'),
+        t('Your email login is kept.'),
+      ].join(' '),
+      action: 'Clear my data',
+      cancel: 'Keep it',
+    );
+    if (!ok || !mounted) return;
+    setState(() => busy = true);
+    try {
+      await clearMyData();
+    } catch (e) {
+      debugPrint('Clearing: $e');
+      if (!mounted) return;
+      setState(() => busy = false);
+      toast(context, '${t('Nothing was cleared.')} ${t(problemText(e))}');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    watch(context);
+    return Center(
+      child: TextButton(
+        onPressed: busy ? null : clear,
+        style: TextButton.styleFrom(foregroundColor: C.plateRed),
+        child: Tr(busy ? 'Clearing…' : 'Clear my data'),
+      ),
     );
   }
 }
@@ -6085,7 +6330,7 @@ class _PartnerScreenState extends State<PartnerScreen> {
   void initState() {
     super.initState();
     // To show which account you are signed in to.
-    if (kIsWeb && app.uid != null) {
+    if (kIsWeb) {
       cloud.ready().then((_) {
         if (mounted) setState(() {});
       }, onError: (Object e) {});
@@ -6127,7 +6372,7 @@ class _PartnerScreenState extends State<PartnerScreen> {
     final ok = await confirm(
       context,
       title: 'Unlink from your partner?',
-      text: 'You keep your own planned meals. The shared plan stops updating.',
+      text: 'You keep the meals and what you planned for yourself. Sharing stops.',
       action: 'Unlink',
       cancel: 'Keep it',
     );
@@ -6170,7 +6415,7 @@ class _PartnerScreenState extends State<PartnerScreen> {
         else ...[
           padded(Tr(
               !linked
-                  ? 'Plan meals and shop together. You share the meal plan and shopping list. Workouts, weight and what you eat stay on this phone.'
+                  ? 'Plan meals and shop together. You share your meals, the meal plan and the shopping list. Workouts, weight and what you eat stay on this phone.'
                   : app.partnerId == null
                       ? 'Waiting for your partner to join'
                       : t('Linked with {0}', [app.partnerName]),
@@ -6239,7 +6484,7 @@ class _PartnerScreenState extends State<PartnerScreen> {
           if (email != null)
             padded(Tr(t('Signed in as {0}', [email]), style: _body))
           else ...[
-            if (app.uid != null)
+            if ((app.uid ?? (kIsWeb ? cloud.uid : null)) != null)
               LineRow(
                 title: 'Save your account',
                 subtitle: 'So you can get the shared plan back on a new phone',
