@@ -1,0 +1,61 @@
+# Builds the web version and publishes it with GitHub Pages.
+# Once, before the first run: Settings > Pages > Source: GitHub Actions.
+name: Web app
+
+on:
+  workflow_dispatch: # the "Run workflow" button on the Actions tab
+  push:
+    branches: [main]
+    paths:
+      - "lib/**"
+      - "pubspec.yaml"
+      - ".github/workflows/web.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One publish at a time.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3 # the version the app was tested with
+          cache: true
+
+      # The repo holds only the app code, so the web files are made here.
+      - name: Create the web project
+        run: |
+          if [ ! -d web ]; then
+            flutter create --platforms=web --project-name workout .
+            # The name shown under the Home Screen icon.
+            sed -i 's/"workout"/"Workout"/' web/manifest.json
+            sed -i 's/content="workout"/content="Workout"/; s/<title>workout</<title>Workout</' web/index.html
+          fi
+
+      - id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Build
+        run: flutter build web --release --base-href "${{ steps.pages.outputs.base_path }}/"
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/web
+
+      - id: deploy
+        uses: actions/deploy-pages@v5

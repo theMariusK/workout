@@ -1,0 +1,52 @@
+# Builds an unsigned iPhone app. Download "workout-ipa" from the finished run,
+# then sign and install it with your own Apple ID (Sideloadly or AltStore).
+name: iOS app
+
+# Started by hand, because Mac build time is limited on private repos.
+on:
+  workflow_dispatch: # the "Run workflow" button on the Actions tab
+
+permissions:
+  contents: read
+
+# A new run replaces one that is still going.
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3 # the version the app was tested with
+          cache: true
+
+      # The repo holds only the app code, so the Xcode project is made here.
+      # Files that already exist, like lib/main.dart, are left alone.
+      - name: Create the Xcode project
+        run: |
+          if [ ! -d ios ]; then
+            flutter create --platforms=ios --org com.themariusk --project-name workout .
+          fi
+
+      - name: Build
+        run: flutter build ios --release --no-codesign
+
+      - name: Package
+        run: |
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry workout.ipa Payload
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: workout-ipa
+          path: workout.ipa
+          if-no-files-found: error
+          retention-days: 14
