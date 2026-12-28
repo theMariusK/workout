@@ -13,6 +13,11 @@ service cloud.firestore {
       return signedIn() && request.auth.uid in get(home(id)).data.members;
     }
 
+    // Each account's own data. Nobody else's, not even a partner's.
+    match /users/{uid}/data/{chunk} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
     // Two people at most.
     match /households/{id} {
       allow read: if signedIn() && request.auth.uid in resource.data.members;

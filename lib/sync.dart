@@ -1,5 +1,5 @@
-// The Firebase side of partner linking: signing in, invite codes, and the shared
-// meal plan and meals. Nothing is stored there until someone links a partner.
+// The Firebase side: email accounts and their data, invite codes, and the meal
+// plan and meals shared with a partner. Guests store nothing there.
 //
 // Who may read and change what is decided by firestore.rules.
 
@@ -42,8 +42,10 @@ String problemText(Object error) {
     'operation-not-allowed' || 'admin-restricted-operation' =>
       'This way of signing in isn’t turned on in Firebase.',
     'email-already-in-use' => 'That email already has an account. Sign in.',
-    'invalid-email' => 'That doesn’t look like an email address.',
-    'weak-password' => 'Use a password of at least 6 characters.',
+    'invalid-email' || 'missing-email' =>
+      'That doesn’t look like an email address.',
+    'weak-password' || 'missing-password' =>
+      'Use a password of at least 6 characters.',
     'invalid-credential' ||
     'wrong-password' ||
     'user-not-found' =>
@@ -86,20 +88,34 @@ class Cloud {
   String? get uid => _signIn?.currentUser?.uid;
   String? get email => _signIn?.currentUser?.email;
 
-  /// Signs in without an account, unless already signed in.
-  Future<String> signIn() async {
+  /// Who is signed in. There has to be someone.
+  Future<String> me() async {
     await ready();
-    final user =
-        _auth.currentUser ?? (await _auth.signInAnonymously()).user!;
+    final user = _auth.currentUser;
+    if (user == null) {
+      throw const CloudProblem('You were signed out. Sign in again.');
+    }
     return user.uid;
   }
 
-  /// Gives the account an email and password, so it can be got back later.
-  Future<void> saveAccount(String email, String password) async {
-    await signIn();
-    await _auth.currentUser!.linkWithCredential(
-        EmailAuthProvider.credential(email: email, password: password));
-    await _auth.currentUser!.reload();
+  Future<String> createAccount(String email, String password) async {
+    await ready();
+    final user = _auth.currentUser;
+    // Partners linked before accounts were needed keep their link this way.
+    if (user != null && user.isAnonymous) {
+      await user.linkWithCredential(
+          EmailAuthProvider.credential(email: email, password: password));
+      await _auth.currentUser!.reload();
+      return user.uid;
+    }
+    final result = await _auth.createUserWithEmailAndPassword(
+        email: email, password: password);
+    return result.user!.uid;
+  }
+
+  Future<void> signOut() async {
+    await ready();
+    await _auth.signOut();
   }
 
   Future<String> signInWithEmail(String email, String password) async {
@@ -113,6 +129,57 @@ class Cloud {
     await ready();
     await _auth.sendPasswordResetEmail(email: email);
   }
+
+  // Your own data: records, grouped into documents.
+
+  CollectionReference<Map<String, dynamic>> _data(String uid) =>
+      _db.collection('users').doc(uid).collection('data');
+
+  static Map<String, String> _records(
+          QuerySnapshot<Map<String, dynamic>> found) =>
+      {
+        for (final d in found.docs)
+          ...Map<String, String>.from(d.data()['r'] ?? const {}),
+      };
+
+  Future<Map<String, String>> fetchData(String uid) async =>
+      _records(await _data(uid).get(_server).timeout(_wait));
+
+  Stream<Map<String, String>> data(String uid) => _data(uid)
+      .snapshots(includeMetadataChanges: true)
+      .where((s) => !s.metadata.isFromCache)
+      .map(_records);
+
+  /// Writes only the records given, all at once. A null removes one.
+  Future<void> writeData(
+      String uid, Map<String, Map<String, String?>> chunks) {
+    final batch = _db.batch();
+    chunks.forEach((chunk, records) {
+      batch.set(
+          _data(uid).doc(chunk),
+          {
+            'r': {
+              for (final e in records.entries)
+                e.key: e.value ?? FieldValue.delete(),
+            },
+          },
+          SetOptions(merge: true));
+    });
+    return batch.commit();
+  }
+
+  Future<void> deleteData(String uid) async {
+    final found = await _data(uid).get(_server).timeout(_wait);
+    final batch = _db.batch();
+    for (final doc in found.docs) {
+      batch.delete(doc.reference);
+    }
+    await batch.commit().timeout(_wait);
+  }
+
+  /// Waits for what was written to reach the database.
+  Future<void> flush() =>
+      _db.waitForPendingWrites().timeout(const Duration(seconds: 10));
 
   // Households
 
@@ -136,11 +203,11 @@ class Cloud {
   }
 
   Future<String> create(String name) async {
-    final me = await signIn();
+    final uid = await me();
     final home = _db.collection('households').doc();
     await home.set({
-      'members': [me],
-      'names': {me: name},
+      'members': [uid],
+      'names': {uid: name},
       'createdAt': FieldValue.serverTimestamp(),
     }).timeout(_wait);
     return home.id;
@@ -148,13 +215,13 @@ class Cloud {
 
   /// A code that lets one person join, for a day.
   Future<String> invite(String household) async {
-    final me = await signIn();
+    final uid = await me();
     final random = Random.secure();
     final code = List.generate(
         8, (_) => _codeLetters[random.nextInt(_codeLetters.length)]).join();
     await _db.collection('invites').doc(code).set({
       'household': household,
-      'createdBy': me,
+      'createdBy': uid,
       'expiresAt': Timestamp.fromDate(
           DateTime.now().add(const Duration(hours: 24))),
     }).timeout(_wait);
@@ -164,7 +231,7 @@ class Cloud {
   Future<String> join(String typed, String name) async {
     const refused = CloudProblem(
         'That code doesn’t work. It may be mistyped, used or expired.');
-    final me = await signIn();
+    final uid = await me();
     final code = cleanCode(typed);
     if (code.length != 8) throw refused;
     final invite = _db.collection('invites').doc(code);
@@ -173,8 +240,8 @@ class Cloud {
     if (household == null) throw refused;
     final batch = _db.batch()
       ..update(_home(household), {
-        'members': FieldValue.arrayUnion([me]),
-        'names.$me': name,
+        'members': FieldValue.arrayUnion([uid]),
+        'names.$uid': name,
         'invite': code,
       })
       ..delete(invite);

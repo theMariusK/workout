@@ -19,12 +19,14 @@ import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'records.dart';
 import 'sync.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await loadApp();
   runApp(AppScope(child: const WorkoutApp()));
+  unawaited(account.resume());
   unawaited(link.start());
 }
 
@@ -441,6 +443,13 @@ class AppState extends ChangeNotifier {
   bool ready = false;
   String name = '';
 
+  // Your account. All empty for a guest, whose data stays on the device.
+  String? account; // its id
+  String? email;
+
+  /// What the account had when this device was last in step with it.
+  Map<String, String> base = {};
+
   // Linking with a partner. All empty until you link.
   String? uid; // your account
   String? household; // what the two of you share
@@ -642,6 +651,7 @@ class AppState extends ChangeNotifier {
         names = {};
         synced = {};
         syncedMeals = {};
+        base = {};
         goal = fresh.goal;
         height = fresh.height;
         sex = fresh.sex;
@@ -935,6 +945,7 @@ class AppState extends ChangeNotifier {
       'names': names,
       'synced': synced,
       'syncedMeals': syncedMeals,
+      'base': base,
       'goal': goal.name,
       'sex': sex.name,
       'activity': activity.name,
@@ -1077,6 +1088,7 @@ class AppState extends ChangeNotifier {
     synced = Map<String, dynamic>.from(m['synced'] as Map? ?? const {});
     syncedMeals =
         Map<String, dynamic>.from(m['syncedMeals'] as Map? ?? const {});
+    base = Map<String, String>.from(m['base'] as Map? ?? const {});
     goal = newGoal;
     sex = newSex;
     activity = newActivity;
@@ -1554,25 +1566,14 @@ class PartnerLink {
 
   /// Makes a code for your partner, setting up the shared plan first if needed.
   Future<String> invite() async {
-    final uid = await cloud.signIn();
+    final uid = await cloud.me();
     if (app.household == null) _attach(uid, await cloud.create(app.name));
     return cloud.invite(app.household!);
   }
 
   Future<void> join(String code) async {
-    final uid = await cloud.signIn();
+    final uid = await cloud.me();
     _attach(uid, await cloud.join(code, app.name));
-  }
-
-  /// Signs in to a saved account and picks up what it shares. False when that
-  /// account isn't linked to anyone.
-  Future<bool> signInToAccount(String email, String password) async {
-    final uid = await cloud.signInWithEmail(email, password);
-    final household = await cloud.findHousehold();
-    app.change(() => app.uid = uid);
-    if (household == null) return false;
-    _attach(uid, household);
-    return true;
   }
 
   Future<void> unlink() async {
@@ -1590,13 +1591,294 @@ class PartnerLink {
 }
 
 // ---------------------------------------------------------------------------
+// Your account
+// ---------------------------------------------------------------------------
+
+final account = AccountSync();
+
+/// What the app would save, as plain data.
+Map<String, dynamic> _plain(AppState state) =>
+    jsonDecode(jsonEncode(state.toSave())) as Map<String, dynamic>;
+
+/// Keeps a signed-in account's data the same on every device it's used on.
+/// Guests have no account, and nothing of theirs leaves the device.
+class AccountSync {
+  StreamSubscription<Records>? _data;
+  Records? _remote;
+  bool _starting = false;
+
+  /// What went wrong, if anything, to show on the account screen.
+  final problem = ValueNotifier<String?>(null);
+
+  /// The session is gone, for example because browser data was cleared.
+  bool signedOut = false;
+
+  late final Map<String, dynamic> _blank = _plain(AppState());
+
+  void _failed(Object e) {
+    debugPrint('Account: $e');
+    problem.value = problemText(e);
+  }
+
+  /// Your data as records. With a partner linked, the plan and meals are
+  /// theirs too and are kept with them instead.
+  Records _records() {
+    if (!app.ready) return {};
+    final records = toRecords(_plain(app), _blank);
+    if (app.household != null) {
+      records.removeWhere((key, _) => isSharedRecord(key));
+    }
+    return records;
+  }
+
+  Future<void> resume() async {
+    if (app.account != null) return start();
+    // Accounts saved before they held everything: move this device's data in.
+    if (!kIsWeb || app.uid == null) return;
+    try {
+      await cloud.ready();
+      final email = cloud.email;
+      if (email != null && cloud.uid == app.uid) {
+        await _use(cloud.uid!, email, null);
+      }
+    } catch (e) {
+      debugPrint('Account: $e');
+    }
+  }
+
+  Future<void> start() async {
+    if (app.account == null || _data != null || _starting || !kIsWeb) return;
+    _starting = true;
+    try {
+      await cloud.ready();
+      if (app.account == null) return;
+      signedOut = cloud.uid != app.account;
+      if (signedOut) {
+        problem.value = 'You were signed out. Sign in again.';
+        return;
+      }
+      problem.value = null;
+      _data = cloud.data(app.account!).listen((records) {
+        problem.value = null;
+        _remote = records;
+        _apply();
+      }, onError: _failed);
+      unawaited(_findPartner());
+    } catch (e) {
+      _failed(e);
+    } finally {
+      _starting = false;
+    }
+  }
+
+  /// Another of your devices may have linked or unlinked a partner.
+  Future<void> _findPartner() async {
+    final before = app.household;
+    try {
+      final home = await cloud.findHousehold();
+      if (app.account == null || app.household != before) return;
+      if (home != null && home != before) {
+        link._attach(app.account!, home);
+      } else if (home == null && before != null) {
+        app.change(link._forget);
+      }
+    } catch (e) {
+      debugPrint('Account: $e');
+    }
+  }
+
+  void stop() {
+    _data?.cancel();
+    _data = null;
+    _remote = null;
+    signedOut = false;
+    problem.value = null;
+  }
+
+  /// Sends what changed here. Not before the account has been read once.
+  void onChange() {
+    if (app.account == null || _remote == null || !app.ready) return;
+    final mine = _records();
+    final now = marks(mine);
+    final changed = <String, String?>{
+      for (final key in {...now.keys, ...app.base.keys})
+        if (now[key] != app.base[key]) key: mine[key],
+    };
+    app.base = now;
+    _send(changed);
+  }
+
+  void _send(Map<String, String?> changed) {
+    if (changed.isEmpty) return;
+    final chunks = <String, Map<String, String?>>{};
+    changed.forEach(
+        (key, value) => (chunks[chunkOf(key)] ??= {})[key] = value);
+    unawaited(cloud.writeData(app.account!, chunks).catchError(_failed));
+  }
+
+  /// Brings in what other devices changed, keeping what was changed here and
+  /// isn't saved yet.
+  void _apply() {
+    final remote = _remote;
+    if (remote == null || app.account == null) return;
+    final theirs = app.household == null
+        ? remote
+        : {
+            for (final e in remote.entries)
+              if (!isSharedRecord(e.key)) e.key: e.value,
+          };
+    // A new account, or one that was cleared, still going through set-up.
+    if (!app.ready && !hasData(theirs)) return;
+    final mine = _records();
+    final merged = app.ready ? merge(app.base, mine, theirs) : theirs;
+    app.base = marks(merged);
+    _send({
+      for (final key in {...remote.keys, ...merged.keys})
+        if (remote[key] != merged[key]) key: merged[key],
+    });
+    if (mapEquals(merged, mine)) {
+      app.change(() {}); // to save what is now in step
+    } else {
+      _show(merged);
+    }
+  }
+
+  void _show(Records records) {
+    if (!hasData(records)) {
+      // Cleared on another device.
+      link.stop();
+      app.reset();
+      return;
+    }
+    final all = {
+      ...records,
+      if (app.household != null)
+        for (final e in toRecords(_plain(app), _blank).entries)
+          if (isSharedRecord(e.key)) e.key: e.value,
+    };
+    app.change(() {
+      app.restore(fromRecords(all, _plain(app), _blank));
+      link._relink();
+    });
+  }
+
+  Future<void> create(String email, String password) async {
+    final uid = await cloud.createAccount(email, password);
+    await _use(uid, email, null);
+  }
+
+  Future<void> signIn(String email, String password) async {
+    if (app.account == null && app.household != null) {
+      throw const CloudProblem(
+          'Unlink from your partner first, or create an account instead to keep the link.');
+    }
+    final uid = await cloud.signInWithEmail(email, password);
+    if (app.account == uid) {
+      stop();
+      await start();
+      unawaited(link.start());
+      return;
+    }
+    final Records saved;
+    try {
+      saved = await cloud.fetchData(uid);
+    } catch (e) {
+      await cloud.signOut();
+      rethrow;
+    }
+    if (app.account != null) {
+      link.stop();
+      app.reset(); // another account's data mustn't end up in this one
+    }
+    await _use(uid, email, hasData(saved) ? saved : null);
+  }
+
+  /// Makes this device work on the account. With [saved] it shows what the
+  /// account holds, and guest data stays put for after logging out. Without,
+  /// what is on the device moves into the account.
+  Future<void> _use(String uid, String email, Records? saved) async {
+    stop();
+    final wasGuest = app.account == null;
+    if (saved != null) link.stop();
+    app.change(() {
+      app.account = uid;
+      app.email = email;
+      app.base = {};
+      if (saved != null) {
+        _received.clear();
+        app.restore(fromRecords(saved, _blank, _blank));
+        app.base = marks(saved);
+      }
+    });
+    if (_diskWorks) {
+      await _disk.setString(
+          _loginKey, jsonEncode({'uid': uid, 'email': email}));
+      if (app.ready) {
+        await _disk.setString(_accountKey, jsonEncode(app.toSave()));
+      } else {
+        await _disk.remove(_accountKey);
+      }
+      if (saved == null && wasGuest) await _disk.remove(_saveKey);
+    }
+    await start();
+  }
+
+  /// Whether everything done here has reached the account.
+  Future<bool> allSaved() async {
+    if (!app.ready) return true;
+    onChange();
+    if (!mapEquals(marks(_records()), app.base)) return false;
+    try {
+      await cloud.ready();
+      await cloud.flush();
+      return problem.value == null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Takes the account off this device and goes back to being a guest.
+  Future<void> logOut() async {
+    await cloud.ready();
+    stop();
+    link.stop();
+    await cloud.signOut();
+    final guest = _diskWorks ? await _disk.getString(_saveKey) : null;
+    app.change(() {
+      final lang = app.lang;
+      app.reset();
+      app.lang = lang; // still the same person at the screen
+      app.account = app.email = null;
+    });
+    if (_diskWorks) {
+      await _disk.remove(_accountKey);
+      await _disk.remove('${_accountKey}_unreadable');
+      await _disk.remove(_loginKey);
+    }
+    if (guest != null) {
+      try {
+        app.change(
+            () => app.restore(jsonDecode(guest) as Map<String, dynamic>));
+      } catch (e) {
+        debugPrint('Guest data could not be opened: $e');
+      }
+    }
+    unawaited(link.start());
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Saving
 // ---------------------------------------------------------------------------
 
-const _saveKey = 'workout_data';
+const _saveKey = 'workout_data'; // a guest's
+const _accountKey = 'workout_data_account'; // the signed-in account's
+const _loginKey = 'workout_account'; // which account that is
 const _saveVersion = 1;
 
 final _disk = SharedPreferencesAsync();
+
+String get _activeKey => app.account == null ? _saveKey : _accountKey;
 
 /// Lets a message show from anywhere, such as when saving fails.
 final _messenger = GlobalKey<ScaffoldMessengerState>();
@@ -1612,14 +1894,24 @@ bool _warned = false;
 /// Opens what was saved last time, then saves again after every change.
 Future<void> loadApp() async {
   try {
-    final text = await _disk.getString(_saveKey);
+    final login = await _disk.getString(_loginKey);
+    if (login != null) {
+      try {
+        final m = jsonDecode(login) as Map;
+        app.email = m['email'] as String;
+        app.account = m['uid'] as String;
+      } catch (e) {
+        debugPrint('Saved login could not be read: $e');
+      }
+    }
+    final text = await _disk.getString(_activeKey);
     if (text != null) {
       try {
         app.restore(jsonDecode(text) as Map<String, dynamic>);
       } catch (e) {
         debugPrint('Saved data could not be opened: $e');
         // Set aside, so starting over doesn't write over it.
-        await _disk.setString('${_saveKey}_unreadable', text);
+        await _disk.setString('${_activeKey}_unreadable', text);
         loadFailed = true;
       }
     }
@@ -1628,7 +1920,9 @@ Future<void> loadApp() async {
     debugPrint('Storage is not available: $e');
     _diskWorks = false;
   }
-  app.addListener(link.onChange); // first, so what it notes is saved too
+  // These go first, so what they note is saved too.
+  app.addListener(link.onChange);
+  app.addListener(account.onChange);
   app.addListener(saveApp);
 }
 
@@ -1642,7 +1936,7 @@ Future<void> saveApp() async {
     _unsaved = false;
     try {
       if (!_diskWorks) throw StateError('Storage is not available');
-      await _disk.setString(_saveKey, jsonEncode(app.toSave()));
+      await _disk.setString(_activeKey, jsonEncode(app.toSave()));
       _warned = false;
     } catch (e) {
       debugPrint('Could not save: $e');
@@ -1659,16 +1953,35 @@ Future<void> saveApp() async {
   _saving = false;
 }
 
-/// Deletes everything saved on this phone and goes back to the setup screen.
-/// A partner link is ended first, which needs the internet: if that fails,
-/// nothing is deleted. An email login isn't touched.
+/// Deletes everything, on this device and in your account, and goes back to
+/// the setup screen. Ending a partner link and emptying the account need the
+/// internet: if that fails, nothing on the device is deleted. The email login
+/// stays.
 Future<void> clearMyData() async {
-  if (app.household != null) await link.unlink();
+  final uid = app.account;
+  account.stop();
+  try {
+    if (app.household != null) await link.unlink();
+    if (uid != null) {
+      if (await cloud.me() != uid) {
+        throw const CloudProblem('You were signed out. Sign in again.');
+      }
+      // If this fails halfway, what is here gets saved to the account again.
+      app.change(() => app.base = {});
+      await cloud.deleteData(uid);
+    }
+  } catch (_) {
+    unawaited(account.start());
+    rethrow;
+  }
   if (_diskWorks) {
-    await _disk.remove(_saveKey);
-    await _disk.remove('${_saveKey}_unreadable');
+    for (final key in [_saveKey, _accountKey]) {
+      await _disk.remove(key);
+      await _disk.remove('${key}_unreadable');
+    }
   }
   app.reset();
+  unawaited(account.start());
 }
 
 // ---------------------------------------------------------------------------
@@ -1922,10 +2235,10 @@ const _lt = <String, String>{
   'Not linked': 'Nesusieta',
   'Linked with {0}': 'Susieta: {0}',
   'Waiting for your partner to join': 'Laukiama, kol prisijungs partneris',
-  'Plan meals and shop together. You share your meals, the meal plan and the shopping list. Workouts, weight and what you eat stay on this phone.':
+  'Plan meals and shop together. You share your meals, the meal plan and the shopping list. Workouts, weight and what you eat stay private.':
       'Planuokite valgius ir apsipirkite kartu. Bendri bus tik patiekalai, '
           'valgiaraštis ir pirkinių sąrašas. Treniruotės, svoris ir tai, ką valgai, lieka '
-          'šiame telefone.',
+          'tik tau.',
   'Create invite code': 'Sukurti pakvietimo kodą',
   'New invite code': 'Naujas pakvietimo kodas',
   'Send this code to your partner. It works once, for 24 hours.':
@@ -1942,20 +2255,13 @@ const _lt = <String, String>{
   'Linking works in the web version for now.':
       'Kol kas susieti galima tik internetinėje versijoje.',
   'Account': 'Paskyra',
-  'Save your account': 'Išsaugoti paskyrą',
-  'So you can get the shared plan back on a new phone':
-      'Kad naujame telefone atgautum bendrą planą',
   'Sign in': 'Prisijungti prie paskyros',
-  'If you saved an account before': 'Jei jau išsaugojai paskyrą anksčiau',
   'Signed in as {0}': 'Prisijungta: {0}',
   'Email': 'El. paštas',
   'Password': 'Slaptažodis',
   'Forgot password?': 'Pamiršai slaptažodį?',
   'Check your email for a link to set a new password.':
       'Paštu gausi nuorodą naujam slaptažodžiui nustatyti.',
-  'Account saved': 'Paskyra išsaugota',
-  'Signed in. This account isn’t linked to anyone yet.':
-      'Prisijungta. Ši paskyra dar su niekuo nesusieta.',
   'This removes every workout and all history, including anything you added. Your profile, latest check-in, meals and the shared meal plan stay.':
       'Bus ištrintos visos treniruotės ir istorija, taip pat ir tai, ką '
           'pridėjai. Profilis, paskutiniai matavimai, patiekalai ir bendras '
@@ -2249,6 +2555,50 @@ const _lt = <String, String>{
   'Best for Excel and Google Sheets.':
       'Tinka „Excel“ ir „Google“ skaičiuoklėms.',
   'Clear sample data': 'Išvalyti pavyzdinius duomenis',
+  'Guest: your data stays on this device':
+      'Svečias: duomenys lieka šiame įrenginyje',
+  'Create account':
+      'Sukurti paskyrą',
+  'Create account or sign in':
+      'Sukurti paskyrą arba prisijungti',
+  'I already have an account':
+      'Jau turiu paskyrą',
+  'Account created':
+      'Paskyra sukurta',
+  'Log out':
+      'Atsijungti',
+  'Log out?':
+      'Atsijungti?',
+  'Log out anyway':
+      'Vis tiek atsijungti',
+  'Your data stays in your account and is removed from the app on this device.':
+      'Duomenys liks tavo paskyroje, o iš programėlės šiame įrenginyje bus pašalinti.',
+  'Not everything is saved':
+      'Ne viskas išsaugota',
+  'Some changes made here haven’t reached your account yet. If you log out now they are lost.':
+      'Kai kurie čia padaryti pakeitimai dar nepasiekė paskyros. Atsijungus dabar jie dings.',
+  'Accounts work in the web version for now.':
+      'Paskyros kol kas veikia tik interneto versijoje.',
+  'You’re using the app as a guest. Your data is saved only on this device.':
+      'Naudojiesi programėle kaip svečias. Duomenys saugomi tik šiame įrenginyje.',
+  'With an account it’s saved online too, and follows you to other devices.':
+      'Su paskyra jie saugomi ir internete, tad bus prieinami kituose įrenginiuose.',
+  'Your data is saved to your account and follows you to other devices.':
+      'Duomenys saugomi tavo paskyroje ir bus prieinami kituose įrenginiuose.',
+  'What’s on this device moves into your account.':
+      'Tai, kas yra šiame įrenginyje, bus perkelta į paskyrą.',
+  'You’ll see your account’s data. Anything here as a guest stays for when you log out. An empty account takes it over.':
+      'Matysi paskyros duomenis. Tai, kas čia įrašyta svečio, liks iki atsijungsi. Tuščia paskyra juos perims.',
+  'You were signed out. Sign in again.':
+      'Buvai atjungtas. Prisijunk iš naujo.',
+  'Unlink from your partner first, or create an account instead to keep the link.':
+      'Pirma atsiek partnerį arba sukurk paskyrą, kad susiejimas liktų.',
+  'Create an account so you don’t lose this link.':
+      'Sukurk paskyrą, kad neprarastum susiejimo.',
+  'Linking needs an account, so the link isn’t lost when you change devices.':
+      'Susiejimui reikia paskyros, kad jis nedingtų pakeitus įrenginį.',
+  'This removes your profile, workouts, weight, food log, meals, meal plan and shopping list from your account and every device signed in to it. You can’t undo it.':
+      'Iš paskyros ir visų prie jos prijungtų įrenginių bus ištrintas profilis, treniruotės, svoris, maisto žurnalas, patiekalai, mitybos planas ir pirkinių sąrašas. Atšaukti negalėsi.',
   'Clear my data': 'Išvalyti mano duomenis',
   'Clear your data?': 'Išvalyti tavo duomenis?',
   'Clearing…': 'Valoma…',
@@ -3130,6 +3480,7 @@ class _SetupScreenState extends State<SetupScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final app = watch(context);
     return Scaffold(
       body: SafeArea(
         child: Form(
@@ -3215,6 +3566,21 @@ class _SetupScreenState extends State<SetupScreen> {
                 const SizedBox(height: 20),
                 FilledButton(
                     onPressed: start, child: const Tr('Start tracking')),
+                if (kIsWeb && app.account == null)
+                  TextButton(
+                    onPressed: () =>
+                        showAccountSheet(context, create: false),
+                    child: const Tr('I already have an account'),
+                  ),
+                if (app.account != null) ...[
+                  const SizedBox(height: 12),
+                  Tr(t('Signed in as {0}', [app.email!]),
+                      textAlign: TextAlign.center, style: _small),
+                  TextButton(
+                    onPressed: () => confirmLogOut(context),
+                    child: const Tr('Log out'),
+                  ),
+                ],
               ],
             ),
           ),
@@ -5965,6 +6331,14 @@ class ProfileScreen extends StatelessWidget {
           onTap: () => showSheet(context, const NameSheet()),
         ),
         LineRow(
+          title: 'Account',
+          subtitle: app.account == null
+              ? 'Guest: your data stays on this device'
+              : t('Signed in as {0}', [app.email!]),
+          trailing: chevron,
+          onTap: () => push(context, const AccountScreen()),
+        ),
+        LineRow(
           title: 'Link partner',
           subtitle: app.household == null
               ? 'Not linked'
@@ -6125,10 +6499,12 @@ class _ClearDataButtonState extends State<ClearDataButton> {
       context,
       title: 'Clear your data?',
       text: [
-        t('This removes your profile, workouts, weight, food log, meals, meal plan and shopping list from this phone. You can’t undo it.'),
+        t(app.account == null
+            ? 'This removes your profile, workouts, weight, food log, meals, meal plan and shopping list from this phone. You can’t undo it.'
+            : 'This removes your profile, workouts, weight, food log, meals, meal plan and shopping list from your account and every device signed in to it. You can’t undo it.'),
         if (app.household != null)
           t('You’ll be unlinked from your partner and your amounts leave the shared plan. Shared meals stay with your partner.'),
-        t('Your email login is kept.'),
+        if (app.account != null) t('Your email login is kept.'),
       ].join(' '),
       action: 'Clear my data',
       cancel: 'Keep it',
@@ -6327,17 +6703,6 @@ class _PartnerScreenState extends State<PartnerScreen> {
   bool busy = false;
 
   @override
-  void initState() {
-    super.initState();
-    // To show which account you are signed in to.
-    if (kIsWeb) {
-      cloud.ready().then((_) {
-        if (mounted) setState(() {});
-      }, onError: (Object e) {});
-    }
-  }
-
-  @override
   void dispose() {
     name.dispose();
     code.dispose();
@@ -6383,27 +6748,11 @@ class _PartnerScreenState extends State<PartnerScreen> {
     });
   }
 
-  Future<void> account({required bool saving}) async {
-    final message = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (context) => Padding(
-        padding: EdgeInsets.fromLTRB(
-            20, 0, 20, 20 + MediaQuery.viewInsetsOf(context).bottom),
-        child: AccountSheet(saving: saving),
-      ),
-    );
-    if (message == null || !mounted) return;
-    setState(() {});
-    toast(context, message);
-  }
-
   @override
   Widget build(BuildContext context) {
     final app = watch(context);
     final linked = app.household != null;
-    final email = kIsWeb ? cloud.email : null;
+    final guest = app.account == null;
     Widget padded(Widget child) => Padding(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 8), child: child);
     return Scaffold(
@@ -6415,7 +6764,7 @@ class _PartnerScreenState extends State<PartnerScreen> {
         else ...[
           padded(Tr(
               !linked
-                  ? 'Plan meals and shop together. You share your meals, the meal plan and the shopping list. Workouts, weight and what you eat stay on this phone.'
+                  ? 'Plan meals and shop together. You share your meals, the meal plan and the shopping list. Workouts, weight and what you eat stay private.'
                   : app.partnerId == null
                       ? 'Waiting for your partner to join'
                       : t('Linked with {0}', [app.partnerName]),
@@ -6427,9 +6776,20 @@ class _PartnerScreenState extends State<PartnerScreen> {
                 : padded(Tr(error ?? problem!,
                     style: _body.copyWith(color: C.plateRed))),
           ),
-          if (app.name.isEmpty)
+          if (guest)
+            padded(Tr(
+                linked
+                    ? 'Create an account so you don’t lose this link.'
+                    : 'Linking needs an account, so the link isn’t lost when you change devices.',
+                style: _body)),
+          if (guest)
+            padded(OutlinedButton(
+              onPressed: () => push(context, const AccountScreen()),
+              child: const Tr('Create account or sign in'),
+            )),
+          if (app.name.isEmpty && (!guest || linked))
             padded(Form(key: form, child: NameField(controller: name))),
-          if (app.partnerId == null) ...[
+          if (app.partnerId == null && (!guest || linked)) ...[
             if (invite != null) ...[
               padded(const Tr(
                   'Send this code to your partner. It works once, for 24 hours.',
@@ -6462,7 +6822,7 @@ class _PartnerScreenState extends State<PartnerScreen> {
               child: Tr(linked ? 'New invite code' : 'Create invite code'),
             )),
           ],
-          if (!linked) ...[
+          if (!linked && !guest) ...[
             const SectionTitle('Got a code from your partner?'),
             padded(TextField(
               controller: code,
@@ -6480,23 +6840,6 @@ class _PartnerScreenState extends State<PartnerScreen> {
               child: const Tr('Join'),
             )),
           ],
-          const SectionTitle('Account'),
-          if (email != null)
-            padded(Tr(t('Signed in as {0}', [email]), style: _body))
-          else ...[
-            if ((app.uid ?? (kIsWeb ? cloud.uid : null)) != null)
-              LineRow(
-                title: 'Save your account',
-                subtitle: 'So you can get the shared plan back on a new phone',
-                onTap: () => account(saving: true),
-              ),
-            if (!linked)
-              LineRow(
-                title: 'Sign in',
-                subtitle: 'If you saved an account before',
-                onTap: () => account(saving: false),
-              ),
-          ],
           if (linked)
             padded(TextButton(
               onPressed: busy ? null : unlink,
@@ -6510,7 +6853,119 @@ class _PartnerScreenState extends State<PartnerScreen> {
   }
 }
 
-/// Email and password, to save an account or sign in to one.
+Future<void> showAccountSheet(BuildContext context,
+    {required bool create}) async {
+  final message = await showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (context) => Padding(
+      padding: EdgeInsets.fromLTRB(
+          20, 0, 20, 20 + MediaQuery.viewInsetsOf(context).bottom),
+      child: AccountSheet(saving: create),
+    ),
+  );
+  if (message == null) return;
+  // The screen underneath may have changed, so not through its context.
+  _messenger.currentState
+    ?..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Tr(message), backgroundColor: C.ink));
+}
+
+Future<void> confirmLogOut(BuildContext context) async {
+  final navigator = Navigator.of(context);
+  final ok = await confirm(
+    context,
+    title: 'Log out?',
+    text: 'Your data stays in your account and is removed from the app on this device.',
+    action: 'Log out',
+    cancel: 'Keep it',
+  );
+  if (!ok) return;
+  if (!await account.allSaved()) {
+    if (!context.mounted) return;
+    final anyway = await confirm(
+      context,
+      title: 'Not everything is saved',
+      text: 'Some changes made here haven’t reached your account yet. If you log out now they are lost.',
+      action: 'Log out anyway',
+      cancel: 'Keep it',
+    );
+    if (!anyway) return;
+  }
+  try {
+    navigator.popUntil((route) => route.isFirst);
+    await account.logOut();
+  } catch (e) {
+    debugPrint('Account: $e');
+    _messenger.currentState?.showSnackBar(SnackBar(
+        content: Tr(problemText(e)), backgroundColor: C.ink));
+  }
+}
+
+class AccountScreen extends StatelessWidget {
+  const AccountScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final app = watch(context);
+    Widget padded(Widget child) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 8), child: child);
+    return Scaffold(
+      appBar: AppBar(title: const Tr('Account')),
+      body: ListView(children: [
+        if (!kIsWeb)
+          padded(const Tr('Accounts work in the web version for now.',
+              style: _body))
+        else if (app.account == null) ...[
+          padded(const Tr(
+              'You’re using the app as a guest. Your data is saved only on this device.',
+              style: _body)),
+          padded(const Tr(
+              'With an account it’s saved online too, and follows you to other devices.',
+              style: _body)),
+          padded(FilledButton(
+            onPressed: () => showAccountSheet(context, create: true),
+            child: const Tr('Create account'),
+          )),
+          padded(OutlinedButton(
+            onPressed: () => showAccountSheet(context, create: false),
+            child: const Tr('Sign in'),
+          )),
+        ] else ...[
+          padded(Tr(t('Signed in as {0}', [app.email!]), style: display(26))),
+          padded(const Tr(
+              'Your data is saved to your account and follows you to other devices.',
+              style: _body)),
+          ValueListenableBuilder<String?>(
+            valueListenable: account.problem,
+            builder: (context, problem, _) => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (problem != null)
+                  padded(Tr(problem,
+                      style: _body.copyWith(color: C.plateRed))),
+                if (account.signedOut)
+                  padded(OutlinedButton(
+                    onPressed: () =>
+                        showAccountSheet(context, create: false),
+                    child: const Tr('Sign in'),
+                  )),
+              ],
+            ),
+          ),
+          padded(TextButton(
+            onPressed: () => confirmLogOut(context),
+            style: TextButton.styleFrom(foregroundColor: C.plateRed),
+            child: const Tr('Log out'),
+          )),
+        ],
+      ]),
+    );
+  }
+}
+
+/// Email and password, to create an account or sign in to one.
 class AccountSheet extends StatefulWidget {
   const AccountSheet({super.key, required this.saving});
   final bool saving;
@@ -6552,13 +7007,11 @@ class _AccountSheetState extends State<AccountSheet> {
   Future<String> submit() async {
     final address = email.text.trim();
     if (widget.saving) {
-      await cloud.saveAccount(address, password.text);
-      return 'Account saved';
+      await account.create(address, password.text);
+      return 'Account created';
     }
-    final linked = await link.signInToAccount(address, password.text);
-    return linked
-        ? t('Signed in as {0}', [address])
-        : 'Signed in. This account isn’t linked to anyone yet.';
+    await account.signIn(address, password.text);
+    return t('Signed in as {0}', [address]);
   }
 
   @override
@@ -6567,8 +7020,14 @@ class _AccountSheetState extends State<AccountSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Tr(widget.saving ? 'Save your account' : 'Sign in',
+            Tr(widget.saving ? 'Create account' : 'Sign in',
                 style: display(28)),
+            const SizedBox(height: 4),
+            Tr(
+                widget.saving
+                    ? 'What’s on this device moves into your account.'
+                    : 'You’ll see your account’s data. Anything here as a guest stays for when you log out. An empty account takes it over.',
+                style: _small),
             const SizedBox(height: 16),
             TextField(
               controller: email,
@@ -6589,7 +7048,7 @@ class _AccountSheetState extends State<AccountSheet> {
             const SizedBox(height: 16),
             FilledButton(
               onPressed: busy ? null : () => run(submit),
-              child: Tr(widget.saving ? 'Save your account' : 'Sign in'),
+              child: Tr(widget.saving ? 'Create account' : 'Sign in'),
             ),
             if (!widget.saving)
               TextButton(
